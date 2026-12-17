@@ -1,0 +1,10 @@
+[package]
+name = "ios-client-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+vr-protocol = { path = "../vr-protocol" }

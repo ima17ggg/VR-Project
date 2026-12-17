@@ -1,0 +1,4 @@
+language = "C"
+pragma_once = true
+include_guard = "VR_RUST_BRIDGE_H"
+autogen_warning = "/* Generado por cbindgen desde crates/pc-bridge-ffi */"

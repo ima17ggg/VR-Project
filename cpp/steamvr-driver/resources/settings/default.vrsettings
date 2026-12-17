@@ -1,0 +1,9 @@
+{
+  "driver_iosjoycon": {
+    "enable": true,
+    "eyeWidth": 1280,
+    "eyeHeight": 1440,
+    "refreshRate": 60.0,
+    "udpPort": 9944
+  }
+}

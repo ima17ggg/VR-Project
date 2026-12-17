@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.20)
+project(driver_iosjoycon LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Busca FFmpeg (ej. instalado con: vcpkg install ffmpeg[nvcodec]:x64-windows)
+find_path(FFMPEG_INCLUDE_DIR libavcodec/avcodec.h REQUIRED)
+find_library(AVCODEC_LIBRARY avcodec REQUIRED)
+find_library(AVUTIL_LIBRARY avutil REQUIRED)
+
+add_library(driver_iosjoycon SHARED
+    src/driver_entry.cpp
+    src/driver_provider.cpp
+    src/virtual_hmd.cpp
+    src/nvenc_encoder.cpp
+)
+
+# SteamVR exige exactamente driver_<nombre>.dll sin prefijo "lib"
+set_target_properties(driver_iosjoycon PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "driver_iosjoycon"
+)
+
+target_compile_definitions(driver_iosjoycon PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+)
+
+target_include_directories(driver_iosjoycon PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/openvr"
+    "${FFMPEG_INCLUDE_DIR}"
+)
+
+target_link_libraries(driver_iosjoycon PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release/pc_bridge_ffi.lib"
+    "${AVCODEC_LIBRARY}"
+    "${AVUTIL_LIBRARY}"
+    d3d11
+    dxgi
+    ws2_32
+    userenv
+    ntdll
+    bcrypt
+    advapi32
+)
+
+# Copia automática de la DLL compilada a resources/bin/win64/ donde SteamVR la espera
+add_custom_command(TARGET driver_iosjoycon POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/resources/bin/win64"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:driver_iosjoycon>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/bin/win64/driver_iosjoycon.dll"
+    COMMENT "Copiando driver_iosjoycon.dll a resources/bin/win64/"
+)

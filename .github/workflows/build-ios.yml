@@ -1,0 +1,47 @@
+name: Build iOS VR App (.ipa)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust target for iOS ARM64
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo build -p ios-client-ffi --target aarch64-apple-ios --release
+
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          brew install xcodegen
+          cd ios
+          xcodegen generate
+
+      - name: Build unsigned iOS .app
+        run: |
+          xcodebuild -project ios/SteamVRJoyCon.xcodeproj \
+            -scheme SteamVRJoyCon \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package .ipa for Sideloadly / AltStore
+        run: |
+          mkdir -p Payload
+          cp -r ios/build/Build/Products/Release-iphoneos/SteamVRJoyCon.app Payload/
+          zip -r SteamVRJoyCon.ipa Payload
+
+      - name: Upload .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SteamVRJoyCon-IPA
+          path: SteamVRJoyCon.ipa

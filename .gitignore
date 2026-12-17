@@ -1,0 +1,10 @@
+/target/
+/build/
+/cpp/build/
+/cpp/steamvr-driver/resources/bin/
+/ios/build/
+/ios/*.xcodeproj/
+capture.h264
+*.pdb
+*.ilk
+/.vscode/

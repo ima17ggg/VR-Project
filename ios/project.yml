@@ -1,0 +1,41 @@
+name: SteamVRJoyCon
+options:
+  bundleIdPrefix: com.customvr
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  SteamVRJoyCon:
+    type: application
+    platform: iOS
+    sources:
+      - path: SteamVRJoyCon
+        excludes:
+          - "Info.plist"
+          - "Bridging-Header.h"
+    info:
+      path: SteamVRJoyCon/Info.plist
+      properties:
+        CFBundleDisplayName: "SteamVR JoyCon"
+        NSCameraUsageDescription: "Necesario para el tracking 6DoF de tu cabeza con ARKit"
+        NSLocalNetworkUsageDescription: "Necesario para recibir video UDP de baja latencia desde SteamVR en tu PC"
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+    dependencies:
+      - sdk: ARKit.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.customvr.steamvrjoycon
+        SWIFT_OBJC_BRIDGING_HEADER: SteamVRJoyCon/Bridging-Header.h
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lios_client_ffi"
