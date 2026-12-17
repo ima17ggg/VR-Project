@@ -1,8 +1,36 @@
 #include "virtual_hmd.hpp"
 #include "vr_rust_bridge.h"
+#include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
+
+// Espacio Chaperone precalibrado (3m x 3m) para que SteamVR NO se quede en negro esperando Room Setup
+static const char* kDefaultChaperoneJson = R"JSON({
+  "jsonid": "chaperone_info",
+  "universes": [
+    {
+      "collision_bounds": [
+        [[-1.5, 0.0, -1.5], [-1.5, 2.4, -1.5], [-1.5, 2.4, 1.5], [-1.5, 0.0, 1.5]],
+        [[-1.5, 0.0, 1.5], [-1.5, 2.4, 1.5], [1.5, 2.4, 1.5], [1.5, 0.0, 1.5]],
+        [[1.5, 0.0, 1.5], [1.5, 2.4, 1.5], [1.5, 2.4, -1.5], [1.5, 0.0, -1.5]],
+        [[1.5, 0.0, -1.5], [1.5, 2.4, -1.5], [-1.5, 2.4, -1.5], [-1.5, 0.0, -1.5]]
+      ],
+      "play_area": [3.0, 3.0],
+      "seated": {
+        "translation": [0.0, 0.0, 0.0],
+        "yaw": 0.0
+      },
+      "standing": {
+        "translation": [0.0, 0.0, 0.0],
+        "yaw": 0.0
+      },
+      "time": "Thu Dec 17 00:00:00 2026",
+      "universeID": "2"
+    }
+  ],
+  "version": 5
+})JSON";
 
 bool VirtualHmdDriver::CreateNvidiaD3D11Device() {
     ComPtr<IDXGIFactory1> factory;
@@ -15,7 +43,6 @@ bool VirtualHmdDriver::CreateNvidiaD3D11Device() {
     for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_ADAPTER_DESC1 desc = {};
         if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-            // 0x10DE = NVIDIA (prioriza tu RTX 2000 Ada sobre los gráficos integrados Intel)
             if (desc.VendorId == 0x10DE) {
                 selectedAdapter = adapter;
                 m_adapterLuid = (static_cast<uint64_t>(desc.AdapterLuid.HighPart) << 32) |
@@ -49,7 +76,6 @@ bool VirtualHmdDriver::CreateNvidiaD3D11Device() {
 vr::EVRInitError VirtualHmdDriver::Activate(uint32_t unObjectId) {
     m_objectId = unObjectId;
 
-    // Lee configuración opcional desde default.vrsettings
     int32_t cfgEyeW = vr::VRSettings()->GetInt32("driver_iosjoycon", "eyeWidth");
     int32_t cfgEyeH = vr::VRSettings()->GetInt32("driver_iosjoycon", "eyeHeight");
     float cfgFps = vr::VRSettings()->GetFloat("driver_iosjoycon", "refreshRate");
@@ -58,6 +84,7 @@ vr::EVRInitError VirtualHmdDriver::Activate(uint32_t unObjectId) {
     if (cfgFps >= 30.0f) m_fps = cfgFps;
 
     if (!CreateNvidiaD3D11Device()) {
+        if (vr::VRDriverLog()) vr::VRDriverLog()->Log("[iosjoycon] ERROR: No se pudo crear D3D11Device NVIDIA.\n");
         return vr::VRInitError_Driver_Failed;
     }
 
@@ -73,8 +100,22 @@ vr::EVRInitError VirtualHmdDriver::Activate(uint32_t unObjectId) {
     vr::VRProperties()->SetUint64Property(props, vr::Prop_CurrentUniverseId_Uint64, 2);
     vr::VRProperties()->SetBoolProperty(props, vr::Prop_IsOnDesktop_Bool, false);
 
+    // Evita que el casco entre en Standby (pantalla negra) aunque el casco esté quieto en la mesa
+    vr::VRProperties()->SetBoolProperty(props, vr::Prop_IgnoreMotionForStandby_Bool, true);
+    vr::VRProperties()->SetBoolProperty(props, vr::Prop_ContainsProximitySensor_Bool, true);
+    vr::VRDriverInput()->CreateBooleanComponent(props, "/proximity", &m_proximityComponent);
+    vr::VRDriverInput()->UpdateBooleanComponent(m_proximityComponent, true, 0.0);
+
+    // Provee Chaperone listo para entrar directo al entorno VR sin quedarse en Room Setup negro
+    vr::VRProperties()->SetStringProperty(props, vr::Prop_DriverProvidedChaperoneJson_String, kDefaultChaperoneJson);
+    vr::VRProperties()->SetBoolProperty(props, vr::Prop_DriverProvidedChaperoneVisibility_Bool, false);
+
     if (m_adapterLuid != 0) {
         vr::VRProperties()->SetUint64Property(props, vr::Prop_GraphicsAdapterLuid_Uint64, m_adapterLuid);
+    }
+
+    if (vr::VRDriverLog()) {
+        vr::VRDriverLog()->Log("[iosjoycon] HMD activado con sensor de proximidad y Chaperone listo.\n");
     }
 
     m_lastVsync = std::chrono::steady_clock::now();
@@ -125,6 +166,9 @@ vr::DriverPose_t VirtualHmdDriver::GetPose() {
 
 void VirtualHmdDriver::RunFrame() {
     if (m_objectId != vr::k_unTrackedDeviceIndexInvalid) {
+        if (m_proximityComponent != vr::k_ulInvalidInputComponentHandle) {
+            vr::VRDriverInput()->UpdateBooleanComponent(m_proximityComponent, true, 0.0);
+        }
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, GetPose(), sizeof(vr::DriverPose_t));
     }
 }
@@ -189,14 +233,24 @@ void VirtualHmdDriver::Present(const vr::PresentInfo_t* pPresentInfo, uint32_t) 
 
     ComPtr<ID3D11Texture2D> sharedTex;
     HANDLE texHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pPresentInfo->backbufferTextureHandle));
-    if (FAILED(m_d3dDevice->OpenSharedResource(texHandle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(sharedTex.GetAddressOf())))) {
+    HRESULT hr = m_d3dDevice->OpenSharedResource(
+        texHandle,
+        __uuidof(ID3D11Texture2D),
+        reinterpret_cast<void**>(sharedTex.GetAddressOf())
+    );
+    if (FAILED(hr)) {
+        if (m_frameCounter == 0 && vr::VRDriverLog()) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "[iosjoycon] OpenSharedResource fallo con HRESULT=0x%08X\n", static_cast<unsigned>(hr));
+            vr::VRDriverLog()->Log(msg);
+        }
         return;
     }
 
     ComPtr<IDXGIKeyedMutex> keyedMutex;
     bool locked = false;
     if (SUCCEEDED(sharedTex.As(&keyedMutex))) {
-        if (keyedMutex->AcquireSync(0, 10) != S_OK) {
+        if (keyedMutex->AcquireSync(0, 15) != S_OK) {
             return;
         }
         locked = true;

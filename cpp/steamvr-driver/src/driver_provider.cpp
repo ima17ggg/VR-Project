@@ -31,7 +31,8 @@ void ServerDriverProvider::RunFrame() {
 }
 
 bool ServerDriverProvider::ShouldBlockStandbyMode() {
-    return false;
+    // Evita que SteamVR apague la pantalla en negro a los 5 segundos
+    return true;
 }
 
 void ServerDriverProvider::EnterStandby() {}

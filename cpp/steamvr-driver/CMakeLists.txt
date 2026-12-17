@@ -4,10 +4,20 @@ project(driver_iosjoycon LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Busca FFmpeg (ej. instalado con: vcpkg install ffmpeg[nvcodec]:x64-windows)
-find_path(FFMPEG_INCLUDE_DIR libavcodec/avcodec.h REQUIRED)
-find_library(AVCODEC_LIBRARY avcodec REQUIRED)
-find_library(AVUTIL_LIBRARY avutil REQUIRED)
+set(LOCAL_FFMPEG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/ffmpeg")
+
+find_path(FFMPEG_INCLUDE_DIR libavcodec/avcodec.h
+    HINTS "${LOCAL_FFMPEG_DIR}/include"
+    REQUIRED
+)
+find_library(AVCODEC_LIBRARY avcodec
+    HINTS "${LOCAL_FFMPEG_DIR}/lib"
+    REQUIRED
+)
+find_library(AVUTIL_LIBRARY avutil
+    HINTS "${LOCAL_FFMPEG_DIR}/lib"
+    REQUIRED
+)
 
 add_library(driver_iosjoycon SHARED
     src/driver_entry.cpp
@@ -38,6 +48,7 @@ target_link_libraries(driver_iosjoycon PRIVATE
     "${AVCODEC_LIBRARY}"
     "${AVUTIL_LIBRARY}"
     d3d11
+    d3dcompiler
     dxgi
     ws2_32
     userenv
@@ -46,7 +57,9 @@ target_link_libraries(driver_iosjoycon PRIVATE
     advapi32
 )
 
-# Copia automática de la DLL compilada a resources/bin/win64/ donde SteamVR la espera
+file(GLOB FFMPEG_RUNTIME_DLLS "${LOCAL_FFMPEG_DIR}/bin/*.dll")
+
+# Copia automática de driver_iosjoycon.dll + DLLs de FFmpeg a resources/bin/win64/
 add_custom_command(TARGET driver_iosjoycon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/resources/bin/win64"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -54,3 +67,11 @@ add_custom_command(TARGET driver_iosjoycon POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/resources/bin/win64/driver_iosjoycon.dll"
     COMMENT "Copiando driver_iosjoycon.dll a resources/bin/win64/"
 )
+
+foreach(FFMPEG_DLL ${FFMPEG_RUNTIME_DLLS})
+    add_custom_command(TARGET driver_iosjoycon POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFMPEG_DLL}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/bin/win64/"
+    )
+endforeach()

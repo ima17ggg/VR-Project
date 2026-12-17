@@ -12,6 +12,7 @@ class VirtualHmdDriver : public vr::ITrackedDeviceServerDriver,
                          public vr::IVRVirtualDisplay {
 private:
     uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+    vr::VRInputComponentHandle_t m_proximityComponent = vr::k_ulInvalidInputComponentHandle;
     uint32_t m_eyeWidth = 1280;
     uint32_t m_eyeHeight = 1440;
     float m_fps = 60.0f;

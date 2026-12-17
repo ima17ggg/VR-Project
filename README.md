@@ -1,6 +1,6 @@
 # iOS SteamVR Streamer + Joy-Con VR (Rust + C++ + Metal/ARKit)
 
-Sistema de streaming VR de ultra-baja latencia desde **SteamVR (Windows + NVIDIA NVENC)** hacia **iOS (VideoToolbox + Metal + ARKit 6DoF)**, preparado para compilar la app `.ipa` en la nube mediante GitHub Actions sin necesitar una Mac física.
+Sistema de streaming VR de ultra-baja latencia desde **SteamVR (Windows + NVIDIA NVENC)** hacia **iOS (VideoToolbox + Metal + ARKit 6DoF)**, preparado para compilar la app `.ipa` en la nube mediante GitHub Actions.
 
 ## Estructura del Proyecto
 
