@@ -1,6 +1,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use vr_protocol::{HeadPose6DoF, VideoChunkHeader, MAX_VIDEO_CHUNK_PAYLOAD};
 
 pub struct UdpStreamer {
@@ -35,7 +36,23 @@ impl UdpStreamer {
                 *addr_guard = Some(src_addr);
             }
 
-            if let Some(pose) = HeadPose6DoF::from_le_bytes(&buf[..len]) {
+            if let Some(mut pose) = HeadPose6DoF::from_le_bytes(&buf[..len]) {
+                // Compatibilidad automatica con el .ipa v1 (56 bytes) ya instalado en el iPhone:
+                // ARKit ya entrega frame.camera.transform en Landscape Right (+X der, +Y arriba, -Z frente),
+                // por lo que deshacemos la rotacion extra de -90 grados en Z multiplicando por q_z(+90 grados).
+                // Los builds v2+ envian un byte 57 (version = 2) ya sin ese offset.
+                let is_v1_packet = len == HeadPose6DoF::WIRE_SIZE;
+                if is_v1_packet {
+                    let [w, x, y, z] = pose.rot;
+                    let s = std::f64::consts::FRAC_1_SQRT_2;
+                    pose.rot = [
+                        (w - z) * s,
+                        (x + y) * s,
+                        (y - x) * s,
+                        (w + z) * s,
+                    ];
+                }
+
                 if let Ok(mut pose_guard) = self.latest_pose.lock() {
                     *pose_guard = pose;
                 }
@@ -79,6 +96,15 @@ impl UdpStreamer {
             packet.extend_from_slice(chunk);
 
             let _ = self.socket.send_to(&packet, target_addr);
+
+            // Micro-espaciado cada 8 paquetes en frames grandes (keyframes IDR) para no saturar
+            // la cola Wi-Fi del router ni el buffer UDP de iOS.
+            if idx > 0 && idx % 8 == 0 {
+                let pause_start = Instant::now();
+                while pause_start.elapsed() < Duration::from_micros(25) {
+                    std::hint::spin_loop();
+                }
+            }
         }
     }
 }

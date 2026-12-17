@@ -46,9 +46,11 @@ pub unsafe extern "C" fn ios_client_connect(
 
     let client = Arc::new(IosClient { socket, pc_addr });
 
-    // Enviamos pose inicial para que la PC descubra nuestra IP y empiece a emitir video
-    let initial_bytes = HeadPose6DoF::default().to_le_bytes();
-    let _ = client.socket.send_to(&initial_bytes, pc_addr);
+    // Enviamos pose inicial v2 (57 bytes) para que la PC descubra nuestra IP
+    let mut init_pkt = [0u8; 57];
+    init_pkt[..56].copy_from_slice(&HeadPose6DoF::default().to_le_bytes());
+    init_pkt[56] = 2;
+    let _ = client.socket.send_to(&init_pkt, pc_addr);
 
     let client_rx = Arc::clone(&client);
     let _ = thread::Builder::new()
@@ -87,6 +89,8 @@ pub extern "C" fn ios_client_send_pose(
         pos: [px, py, pz],
         rot: [qw, qx, qy, qz],
     };
-    let bytes = pose.to_le_bytes();
-    let _ = client.socket.send_to(&bytes, client.pc_addr);
+    let mut pkt = [0u8; 57];
+    pkt[..56].copy_from_slice(&pose.to_le_bytes());
+    pkt[56] = 2; // Protocolo v2: orientacion Landscape Right directa sin offset de -90 grados
+    let _ = client.socket.send_to(&pkt, client.pc_addr);
 }

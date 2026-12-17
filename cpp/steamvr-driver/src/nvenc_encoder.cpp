@@ -233,7 +233,9 @@ bool NvencEncoder::RecreateCodec(uint32_t width, uint32_t height, DXGI_FORMAT te
     framesCtx->sw_format = AV_PIX_FMT_BGRA;
     framesCtx->width = static_cast<int>(width);
     framesCtx->height = static_cast<int>(height);
-    framesCtx->initial_pool_size = 2;
+    // IMPORTANTE: initial_pool_size DEBE ser 0 para que D3D11VA asigne texturas individuales dinamicamente
+    // y no se agote el pool fijo de superficies internas de NVENC.
+    framesCtx->initial_pool_size = 0;
 
     if (av_hwframe_ctx_init(m_hwFramesCtx) < 0) {
         LogDriver("[iosjoycon] ERROR: Fallo av_hwframe_ctx_init(BGRA).\n");
@@ -247,14 +249,17 @@ bool NvencEncoder::RecreateCodec(uint32_t width, uint32_t height, DXGI_FORMAT te
     m_codecCtx->time_base = { 1, m_fps };
     m_codecCtx->framerate = { m_fps, 1 };
     m_codecCtx->pix_fmt = AV_PIX_FMT_D3D11;
-    m_codecCtx->bit_rate = 30'000'000;
+    m_codecCtx->bit_rate = 12'000'000;
+    m_codecCtx->rc_max_rate = 12'000'000;
+    m_codecCtx->rc_buffer_size = 400'000;
     m_codecCtx->max_b_frames = 0;
-    m_codecCtx->gop_size = m_fps * 2;
+    m_codecCtx->gop_size = (m_fps >= 30) ? (m_fps / 2) : 15; // Keyframe IDR cada 0.5s
     m_codecCtx->hw_frames_ctx = av_buffer_ref(m_hwFramesCtx);
 
     av_opt_set(m_codecCtx->priv_data, "preset", "p1", 0);
     av_opt_set(m_codecCtx->priv_data, "tune", "ull", 0);
     av_opt_set(m_codecCtx->priv_data, "zerolatency", "1", 0);
+    av_opt_set(m_codecCtx->priv_data, "delay", "0", 0);
     av_opt_set(m_codecCtx->priv_data, "forced-idr", "1", 0);
 
     int openRet = avcodec_open2(m_codecCtx, codec, nullptr);
