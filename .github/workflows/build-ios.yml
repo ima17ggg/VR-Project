@@ -12,9 +12,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust target for iOS ARM64
+      - name: Install Rust toolchain for iOS ARM64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Build Rust iOS static library
         run: |
-          rustup target add aarch64-apple-ios
           cargo build -p ios-client-ffi --target aarch64-apple-ios --release
 
       - name: Generate Xcode project via XcodeGen
