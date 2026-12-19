@@ -8,3 +8,4 @@ crate-type = ["staticlib"]
 
 [dependencies]
 vr-protocol = { path = "../vr-protocol" }
+joycon-tracker = { path = "../joycon-tracker" }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/vr-protocol",
+    "crates/joycon-tracker",
     "crates/pc-bridge-ffi",
     "crates/ios-client-ffi",
     "tools/pc-test-viewer",

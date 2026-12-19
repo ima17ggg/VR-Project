@@ -14,6 +14,16 @@ vr::EVRInitError ServerDriverProvider::Init(vr::IVRDriverContext* pDriverContext
         vr::TrackedDeviceClass_HMD,
         &m_hmd
     );
+    vr::VRServerDriverHost()->TrackedDeviceAdded(
+        "JOYCON-LEFT-001",
+        vr::TrackedDeviceClass_Controller,
+        &m_leftController
+    );
+    vr::VRServerDriverHost()->TrackedDeviceAdded(
+        "JOYCON-RIGHT-001",
+        vr::TrackedDeviceClass_Controller,
+        &m_rightController
+    );
 
     return vr::VRInitError_None;
 }
@@ -28,6 +38,21 @@ const char* const* ServerDriverProvider::GetInterfaceVersions() {
 
 void ServerDriverProvider::RunFrame() {
     m_hmd.RunFrame();
+    m_leftController.RunFrame();
+    m_rightController.RunFrame();
+
+    // Reenvía eventos de vibración háptica de los juegos VR hacia el HD Rumble del Joy-Con en Rust
+    vr::VREvent_t ev = {};
+    while (vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev))) {
+        if (ev.eventType == vr::VREvent_Input_HapticVibration) {
+            const auto& hap = ev.data.hapticVibration;
+            if (hap.componentHandle == m_leftController.GetHapticComponent()) {
+                vr_bridge_trigger_haptic(0, hap.fAmplitude);
+            } else if (hap.componentHandle == m_rightController.GetHapticComponent()) {
+                vr_bridge_trigger_haptic(1, hap.fAmplitude);
+            }
+        }
+    }
 }
 
 bool ServerDriverProvider::ShouldBlockStandbyMode() {

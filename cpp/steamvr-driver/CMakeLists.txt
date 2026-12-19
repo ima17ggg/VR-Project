@@ -23,6 +23,7 @@ add_library(driver_iosjoycon SHARED
     src/driver_entry.cpp
     src/driver_provider.cpp
     src/virtual_hmd.cpp
+    src/joycon_controller.cpp
     src/nvenc_encoder.cpp
 )
 
@@ -55,6 +56,8 @@ target_link_libraries(driver_iosjoycon PRIVATE
     ntdll
     bcrypt
     advapi32
+    setupapi
+    hid
 )
 
 file(GLOB FFMPEG_RUNTIME_DLLS "${LOCAL_FFMPEG_DIR}/bin/*.dll")

@@ -1,5 +1,6 @@
 mod udp_streamer;
 
+use joycon_tracker::JoyConManager;
 use std::sync::{Arc, OnceLock};
 use udp_streamer::UdpStreamer;
 use vr_protocol::HeadPose6DoF;
@@ -7,11 +8,50 @@ use vr_protocol::HeadPose6DoF;
 /// Estructura exportada por FFI hacia C++ (mismo layout binario que `HeadPose6DoF`).
 pub type HeadPoseC = HeadPose6DoF;
 
-static STREAMER: OnceLock<Arc<UdpStreamer>> = OnceLock::new();
+/// Estado completo de un mando Joy-Con exportado a C++ (`vr_rust_bridge.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ControllerStateC {
+    pub connected: bool,
+    pub pos: [f64; 3],
+    pub rot: [f64; 4],
+    pub stick_x: f32,
+    pub stick_y: f32,
+    pub trigger: f32,
+    pub grip: f32,
+    pub btn_primary: bool,
+    pub btn_secondary: bool,
+    pub btn_system: bool,
+    pub btn_stick: bool,
+}
 
-/// Inicializa el servidor UDP en el puerto indicado (ej. 9944).
+impl Default for ControllerStateC {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            pos: [0.0; 3],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            stick_x: 0.0,
+            stick_y: 0.0,
+            trigger: 0.0,
+            grip: 0.0,
+            btn_primary: false,
+            btn_secondary: false,
+            btn_system: false,
+            btn_stick: false,
+        }
+    }
+}
+
+static STREAMER: OnceLock<Arc<UdpStreamer>> = OnceLock::new();
+static JOYCONS: OnceLock<Arc<JoyConManager>> = OnceLock::new();
+
+/// Inicializa el servidor UDP (ej. 9944) y el hilo Bluetooth de los Joy-Cons a 200 Hz.
 #[no_mangle]
 pub extern "C" fn vr_bridge_init(port: u16) -> bool {
+    if JOYCONS.get().is_none() {
+        let _ = JOYCONS.set(JoyConManager::start());
+    }
     if STREAMER.get().is_some() {
         return true;
     }
@@ -31,6 +71,38 @@ pub extern "C" fn vr_bridge_get_head_pose() -> HeadPoseC {
         .get()
         .map(|s| s.latest_head_pose())
         .unwrap_or_default()
+}
+
+/// Obtiene pose 3D + botones del Joy-Con (`hand`: 0 = Izquierdo, 1 = Derecho).
+#[no_mangle]
+pub extern "C" fn vr_bridge_get_controller_state(hand: u8) -> ControllerStateC {
+    let Some(mgr) = JOYCONS.get() else {
+        return ControllerStateC::default();
+    };
+    let head = vr_bridge_get_head_pose();
+    let (snap, pos) = mgr.controller_pose_and_inputs(hand as usize, head.pos, head.rot);
+
+    ControllerStateC {
+        connected: snap.connected,
+        pos,
+        rot: snap.rot,
+        stick_x: snap.stick_x,
+        stick_y: snap.stick_y,
+        trigger: snap.trigger,
+        grip: snap.grip,
+        btn_primary: snap.btn_primary,
+        btn_secondary: snap.btn_secondary,
+        btn_system: snap.btn_system,
+        btn_stick: snap.btn_stick,
+    }
+}
+
+/// Dispara un pulso de vibración HD Rumble en el Joy-Con (`hand`: 0 = Izq, 1 = Der).
+#[no_mangle]
+pub extern "C" fn vr_bridge_trigger_haptic(hand: u8, amplitude: f32) {
+    if let Some(mgr) = JOYCONS.get() {
+        mgr.request_haptic(hand as usize, amplitude);
+    }
 }
 
 /// Envía un fotograma H.264 Annex-B codificado por NVENC al iPhone fragmentado por UDP.
