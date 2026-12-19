@@ -6,8 +6,36 @@ pub const NINTENDO_VID: u16 = 0x057E;
 pub const JOYCON_L_PID: u16 = 0x2006;
 pub const JOYCON_R_PID: u16 = 0x2007;
 
-// Vibración neutra obligatoria en los paquetes de salida de Nintendo Switch
 pub const NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
+
+#[derive(Clone, Copy)]
+pub struct StickCalibration {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub min_dx: f32,
+    pub max_dx: f32,
+    pub min_dy: f32,
+    pub max_dy: f32,
+}
+
+impl Default for StickCalibration {
+    fn default() -> Self {
+        Self {
+            center_x: 2048.0,
+            center_y: 2048.0,
+            min_dx: 1350.0,
+            max_dx: 1350.0,
+            min_dy: 1350.0,
+            max_dy: 1350.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct JoyConCalibration {
+    pub imu: ImuCalibration,
+    pub stick: StickCalibration,
+}
 
 #[derive(Clone, Copy)]
 pub struct ImuCalibration {
@@ -19,22 +47,26 @@ pub struct ImuCalibration {
 
 impl Default for ImuCalibration {
     fn default() -> Self {
+        let deg_to_rad = std::f32::consts::PI / 180.0;
         Self {
             gyro_offset: [0.0; 3],
-            gyro_scale: [0.00122173; 3], // ~0.07 deg/s por LSB -> rad/s
+            gyro_scale: [(936.0 * deg_to_rad) / 15335.0; 3],
             accel_offset: [0.0; 3],
-            accel_scale: [1.0 / 4096.0; 3], // 4096 LSB = 1G
+            accel_scale: [1.0 / 4096.0; 3], // 4096 LSB = 1.0 G (16384 = rango 4G)
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct RawImuSample {
+    pub valid: bool,
     pub accel_g: [f32; 3],
     pub gyro_rads: [f32; 3],
 }
 
 pub struct ParsedJoyConPacket {
+    pub raw_stick_x: u16,
+    pub raw_stick_y: u16,
     pub stick_x: f32,
     pub stick_y: f32,
     pub trigger: f32,
@@ -59,18 +91,15 @@ pub fn send_subcommand(dev: &HidDevice, pkt_num: &mut u8, subcmd: u8, args: &[u8
     let _ = dev.write(&buf);
 }
 
-/// Envía un pulso de vibración HD Rumble (o vibración neutra para detener).
-/// En Windows HID, todos los Output Reports del Joy-Con deben medir 49 bytes.
 pub fn send_rumble(dev: &HidDevice, pkt_num: &mut u8, amplitude: f32) {
     let mut buf = [0u8; 49];
-    buf[0] = 0x10; // Reporte rápido de solo vibración
+    buf[0] = 0x10;
     buf[1] = *pkt_num & 0x0F;
     *pkt_num = pkt_num.wrapping_add(1);
 
     if amplitude <= 0.05 {
         buf[2..10].copy_from_slice(&NEUTRAL_RUMBLE);
     } else {
-        // Frecuencia ~160 Hz con amplitud escalada para sensación táctil VR limpia
         let amp_byte = (0x40 + (amplitude.clamp(0.0, 1.0) * 52.0) as u8).min(0x74);
         let pattern = [0x74, 0x00, amp_byte, 0x40, 0x74, 0x00, amp_byte, 0x40];
         buf[2..10].copy_from_slice(&pattern);
@@ -78,64 +107,161 @@ pub fn send_rumble(dev: &HidDevice, pkt_num: &mut u8, amplitude: f32) {
     let _ = dev.write(&buf);
 }
 
-pub fn initialize_joycon(dev: &HidDevice, pkt_num: &mut u8) -> ImuCalibration {
-    let _ = dev.set_blocking_mode(true);
-    let cal = read_spi_imu_calibration(dev, pkt_num).unwrap_or_default();
-
-    send_subcommand(dev, pkt_num, 0x40, &[0x01]); // Activar IMU 6 ejes
-    thread::sleep(Duration::from_millis(20));
-    send_subcommand(dev, pkt_num, 0x48, &[0x01]); // Activar vibración HD Rumble
-    thread::sleep(Duration::from_millis(20));
-    send_subcommand(dev, pkt_num, 0x30, &[0x01]); // LED fijo de Jugador 1
-    thread::sleep(Duration::from_millis(20));
-    send_subcommand(dev, pkt_num, 0x03, &[0x30]); // Modo 0x30 completo a 60 Hz (3 muestras = 200 Hz)
-    thread::sleep(Duration::from_millis(10));
-
-    let _ = dev.set_blocking_mode(false);
-    cal
+/// Re-despierta el sensor IMU en caliente sin bloquear el hilo de lectura
+pub fn wake_imu_nonblocking(dev: &HidDevice, pkt_num: &mut u8) {
+    send_subcommand(dev, pkt_num, 0x40, &[0x01]);
+    send_subcommand(dev, pkt_num, 0x03, &[0x30]);
 }
 
-fn read_spi_imu_calibration(dev: &HidDevice, pkt_num: &mut u8) -> Option<ImuCalibration> {
-    // Primero intentamos leer calibración de fábrica en SPI 0x6020 (24 bytes)
-    send_subcommand(dev, pkt_num, 0x10, &[0x20, 0x60, 0x00, 0x00, 24]);
+fn read_spi_range(dev: &HidDevice, pkt_num: &mut u8, addr: u32, len: u8) -> Option<Vec<u8>> {
+    let _ = dev.set_blocking_mode(false);
+    let mut flush = [0u8; 64];
+    while let Ok(n) = dev.read(&mut flush) {
+        if n == 0 {
+            break;
+        }
+    }
+    let _ = dev.set_blocking_mode(true);
+
+    let addr_le = addr.to_le_bytes();
+    send_subcommand(
+        dev,
+        pkt_num,
+        0x10,
+        &[addr_le[0], addr_le[1], addr_le[2], addr_le[3], len],
+    );
 
     let mut buf = [0u8; 64];
-    for _ in 0..20 {
-        if let Ok(len) = dev.read_timeout(&mut buf, 30) {
-            if len >= 44 && buf[0] == 0x21 && buf[14] == 0x10 && buf[15] == 0x20 && buf[16] == 0x60 {
-                let spi = &buf[20..44];
-                let i16_at = |i: usize| i16::from_le_bytes([spi[i], spi[i + 1]]) as f32;
-
-                let acc_orig = [i16_at(0), i16_at(2), i16_at(4)];
-                let acc_sens = [i16_at(6), i16_at(8), i16_at(10)];
-                let gyr_orig = [i16_at(12), i16_at(14), i16_at(16)];
-                let gyr_sens = [i16_at(18), i16_at(20), i16_at(22)];
-
-                let deg_to_rad = std::f32::consts::PI / 180.0;
-                return Some(ImuCalibration {
-                    accel_offset: acc_orig,
-                    accel_scale: [
-                        1.0 / (acc_sens[0] - acc_orig[0]).abs().max(1000.0),
-                        1.0 / (acc_sens[1] - acc_orig[1]).abs().max(1000.0),
-                        1.0 / (acc_sens[2] - acc_orig[2]).abs().max(1000.0),
-                    ],
-                    gyro_offset: gyr_orig,
-                    gyro_scale: [
-                        (936.0 * deg_to_rad) / (gyr_sens[0] - gyr_orig[0]).abs().max(5000.0),
-                        (936.0 * deg_to_rad) / (gyr_sens[1] - gyr_orig[1]).abs().max(5000.0),
-                        (936.0 * deg_to_rad) / (gyr_sens[2] - gyr_orig[2]).abs().max(5000.0),
-                    ],
-                });
+    for _ in 0..25 {
+        if let Ok(n) = dev.read_timeout(&mut buf, 20) {
+            if n >= (20 + len as usize)
+                && buf[0] == 0x21
+                && buf[14] == 0x10
+                && buf[15..19] == addr_le
+            {
+                return Some(buf[20..20 + len as usize].to_vec());
             }
         }
     }
     None
 }
 
+fn parse_imu_spi_bytes(spi: &[u8]) -> ImuCalibration {
+    let i16_at = |i: usize| i16::from_le_bytes([spi[i], spi[i + 1]]);
+    let acc_orig = [i16_at(0), i16_at(2), i16_at(4)];
+    let acc_sens = [i16_at(6), i16_at(8), i16_at(10)];
+    let gyr_orig = [i16_at(12), i16_at(14), i16_at(16)];
+    let gyr_sens = [i16_at(18), i16_at(20), i16_at(22)];
+
+    // En mandos compatibles ("Wireless Gamepad") donde acc_sens == 16384 y gyr_sens == 15335
+    // idénticos en los 3 ejes, el firmware interno ya resta los offsets crudos antes de enviar 0x30.
+    let is_precalibrated_clone = acc_sens == [16384, 16384, 16384] && gyr_sens == [15335, 15335, 15335];
+
+    let deg_to_rad = std::f32::consts::PI / 180.0;
+    if is_precalibrated_clone {
+        ImuCalibration {
+            accel_offset: [0.0; 3],
+            // En SPI de Switch, acc_sens (16384) representa el rango de 4.0 G -> 1G = 4096 LSB
+            accel_scale: [4.0 / 16384.0; 3],
+            gyro_offset: [0.0; 3],
+            gyro_scale: [(936.0 * deg_to_rad) / 15335.0; 3],
+        }
+    } else {
+        let ao = [acc_orig[0] as f32, acc_orig[1] as f32, acc_orig[2] as f32];
+        let asens = [acc_sens[0] as f32, acc_sens[1] as f32, acc_sens[2] as f32];
+        let go = [gyr_orig[0] as f32, gyr_orig[1] as f32, gyr_orig[2] as f32];
+        let gsens = [gyr_sens[0] as f32, gyr_sens[1] as f32, gyr_sens[2] as f32];
+        ImuCalibration {
+            accel_offset: ao,
+            // Fórmula oficial Nintendo (dekuNukem): 4.0 G / (acc_sens - acc_orig)
+            accel_scale: [
+                4.0 / (asens[0] - ao[0]).abs().max(4000.0),
+                4.0 / (asens[1] - ao[1]).abs().max(4000.0),
+                4.0 / (asens[2] - ao[2]).abs().max(4000.0),
+            ],
+            gyro_offset: go,
+            gyro_scale: [
+                (936.0 * deg_to_rad) / (gsens[0] - go[0]).abs().max(5000.0),
+                (936.0 * deg_to_rad) / (gsens[1] - go[1]).abs().max(5000.0),
+                (936.0 * deg_to_rad) / (gsens[2] - go[2]).abs().max(5000.0),
+            ],
+        }
+    }
+}
+
+fn parse_stick_spi_bytes(b: &[u8], is_right: bool) -> Option<StickCalibration> {
+    if b.len() < 9 {
+        return None;
+    }
+    let d0 = (((b[1] as u16) << 8) & 0x0F00) | (b[0] as u16);
+    let d1 = ((b[2] as u16) << 4) | ((b[1] as u16) >> 4);
+    let d2 = (((b[4] as u16) << 8) & 0x0F00) | (b[3] as u16);
+    let d3 = ((b[5] as u16) << 4) | ((b[4] as u16) >> 4);
+    let d4 = (((b[7] as u16) << 8) & 0x0F00) | (b[6] as u16);
+    let d5 = ((b[8] as u16) << 4) | ((b[7] as u16) >> 4);
+
+    let (cx, cy, min_x, max_x, min_y, max_y) = if is_right {
+        (d0, d1, d2, d4, d3, d5)
+    } else {
+        (d2, d3, d4, d0, d5, d1)
+    };
+
+    if !(1100..=3000).contains(&cx) || !(1100..=3000).contains(&cy) {
+        return None;
+    }
+
+    Some(StickCalibration {
+        center_x: cx as f32,
+        center_y: cy as f32,
+        min_dx: (min_x as f32).max(600.0),
+        max_dx: (max_x as f32).max(600.0),
+        min_dy: (min_y as f32).max(600.0),
+        max_dy: (max_y as f32).max(600.0),
+    })
+}
+
+pub fn initialize_joycon(dev: &HidDevice, pkt_num: &mut u8, is_right: bool) -> JoyConCalibration {
+    let imu_cal = read_spi_range(dev, pkt_num, 0x8026, 26)
+        .filter(|d| d[0] == 0xB2 && d[1] == 0xA1)
+        .map(|d| parse_imu_spi_bytes(&d[2..26]))
+        .or_else(|| read_spi_range(dev, pkt_num, 0x6020, 24).map(|d| parse_imu_spi_bytes(&d)))
+        .unwrap_or_default();
+
+    let (user_stick_addr, factory_stick_addr) = if is_right {
+        (0x801Bu32, 0x6046u32)
+    } else {
+        (0x8010u32, 0x603Du32)
+    };
+
+    let stick_cal = read_spi_range(dev, pkt_num, user_stick_addr, 11)
+        .filter(|d| d[0] == 0xB2 && d[1] == 0xA1)
+        .and_then(|d| parse_stick_spi_bytes(&d[2..11], is_right))
+        .or_else(|| {
+            read_spi_range(dev, pkt_num, factory_stick_addr, 9)
+                .and_then(|d| parse_stick_spi_bytes(&d, is_right))
+        })
+        .unwrap_or_default();
+
+    send_subcommand(dev, pkt_num, 0x40, &[0x01]);
+    thread::sleep(Duration::from_millis(20));
+    send_subcommand(dev, pkt_num, 0x48, &[0x01]);
+    thread::sleep(Duration::from_millis(20));
+    send_subcommand(dev, pkt_num, 0x30, &[0x01]);
+    thread::sleep(Duration::from_millis(20));
+    send_subcommand(dev, pkt_num, 0x03, &[0x30]);
+    thread::sleep(Duration::from_millis(10));
+
+    let _ = dev.set_blocking_mode(false);
+    JoyConCalibration {
+        imu: imu_cal,
+        stick: stick_cal,
+    }
+}
+
 pub fn parse_report_0x30(
     buf: &[u8],
     is_right: bool,
-    cal: &ImuCalibration,
+    cal: &JoyConCalibration,
 ) -> Option<ParsedJoyConPacket> {
     if buf.len() < 49 || buf[0] != 0x30 {
         return None;
@@ -146,59 +272,87 @@ pub fn parse_report_0x30(
             let b = buf[3];
             let s = buf[4];
             (
-                if (b & 0x80) != 0 { 1.0 } else { 0.0 }, // ZR -> Trigger
-                if (b & 0x40) != 0 { 1.0 } else { 0.0 }, // R  -> Grip
-                (b & 0x04) != 0,                         // B  -> Botón A en Oculus
-                (b & 0x08) != 0,                         // A  -> Botón B en Oculus
-                (s & 0x02) != 0,                         // +  -> Menú / Sistema
-                (s & 0x04) != 0,                         // Click Stick Derecho
-                (s & 0x10) != 0,                         // Home -> Recentrar mano derecha
+                if (b & 0x80) != 0 { 1.0 } else { 0.0 },
+                if (b & 0x40) != 0 { 1.0 } else { 0.0 },
+                (b & 0x04) != 0,
+                (b & 0x08) != 0,
+                (s & 0x02) != 0,
+                (s & 0x04) != 0,
+                (s & 0x10) != 0,
                 &buf[9..12],
             )
         } else {
             let b = buf[5];
             let s = buf[4];
             (
-                if (b & 0x80) != 0 { 1.0 } else { 0.0 }, // ZL -> Trigger
-                if (b & 0x40) != 0 { 1.0 } else { 0.0 }, // L  -> Grip
-                (b & 0x01) != 0,                         // Abajo -> Botón X en Oculus
-                (b & 0x08) != 0,                         // Izq   -> Botón Y en Oculus
-                (s & 0x01) != 0,                         // -     -> Menú / Sistema
-                (s & 0x08) != 0,                         // Click Stick Izquierdo
-                (s & 0x20) != 0,                         // Capture -> Recentrar mano izquierda
+                if (b & 0x80) != 0 { 1.0 } else { 0.0 },
+                if (b & 0x40) != 0 { 1.0 } else { 0.0 },
+                (b & 0x01) != 0,
+                (b & 0x08) != 0,
+                (s & 0x01) != 0,
+                (s & 0x08) != 0,
+                (s & 0x20) != 0,
                 &buf[6..9],
             )
         };
 
     let raw_x = (stick_bytes[0] as u16) | (((stick_bytes[1] & 0x0F) as u16) << 8);
     let raw_y = ((stick_bytes[1] >> 4) as u16) | ((stick_bytes[2] as u16) << 4);
-    let norm_axis = |v: u16| -> f32 {
-        let n = ((v as f32 - 2048.0) / 1350.0).clamp(-1.0, 1.0);
-        if n.abs() < 0.14 {
-            0.0
-        } else {
-            n
-        }
+
+    let dx = raw_x as f32 - cal.stick.center_x;
+    let dy = raw_y as f32 - cal.stick.center_y;
+    let nx = if dx >= 0.0 {
+        (dx / cal.stick.max_dx).clamp(0.0, 1.0)
+    } else {
+        (dx / cal.stick.min_dx).clamp(-1.0, 0.0)
+    };
+    let ny = if dy >= 0.0 {
+        (dy / cal.stick.max_dy).clamp(0.0, 1.0)
+    } else {
+        (dy / cal.stick.min_dy).clamp(-1.0, 0.0)
     };
 
+    let deadzone = 0.24f32;
+    let mag = (nx * nx + ny * ny).sqrt();
+    let (stick_x, stick_y) = if mag <= deadzone {
+        (0.0, 0.0)
+    } else {
+        let scaled = ((mag - deadzone) / (1.0 - deadzone)).min(1.0) / mag;
+        (nx * scaled, ny * scaled)
+    };
+
+    let imu = &cal.imu;
     let parse_sample = |offset: usize| -> RawImuSample {
-        let i16_le = |o: usize| i16::from_le_bytes([buf[offset + o], buf[offset + o + 1]]) as f32;
-        let ax = (i16_le(0) - cal.accel_offset[0]) * cal.accel_scale[0];
-        let ay = (i16_le(2) - cal.accel_offset[1]) * cal.accel_scale[1];
-        let az = (i16_le(4) - cal.accel_offset[2]) * cal.accel_scale[2];
+        let i16_raw = |o: usize| i16::from_le_bytes([buf[offset + o], buf[offset + o + 1]]);
+        let (rx, ry, rz) = (i16_raw(0), i16_raw(2), i16_raw(4));
+        let (rgx, rgy, rgz) = (i16_raw(6), i16_raw(8), i16_raw(10));
 
-        let gx = (i16_le(6) - cal.gyro_offset[0]) * cal.gyro_scale[0];
-        let gy = (i16_le(8) - cal.gyro_offset[1]) * cal.gyro_scale[1];
-        let gz = (i16_le(10) - cal.gyro_offset[2]) * cal.gyro_scale[2];
+        // Slot vacío o IMU dormido en este sub-frame
+        if rx == 0 && ry == 0 && rz == 0 && rgx == 0 && rgy == 0 && rgz == 0 {
+            return RawImuSample {
+                valid: false,
+                accel_g: [0.0; 3],
+                gyro_rads: [0.0; 3],
+            };
+        }
 
-        // Conversión a ejes SteamVR (+X derecha, +Y arriba, -Z frente)
+        let ax = (rx as f32 - imu.accel_offset[0]) * imu.accel_scale[0];
+        let ay = (ry as f32 - imu.accel_offset[1]) * imu.accel_scale[1];
+        let az = (rz as f32 - imu.accel_offset[2]) * imu.accel_scale[2];
+
+        let gx = (rgx as f32 - imu.gyro_offset[0]) * imu.gyro_scale[0];
+        let gy = (rgy as f32 - imu.gyro_offset[1]) * imu.gyro_scale[1];
+        let gz = (rgz as f32 - imu.gyro_offset[2]) * imu.gyro_scale[2];
+
         if is_right {
             RawImuSample {
+                valid: true,
                 accel_g: [ay, -az, -ax],
                 gyro_rads: [gy, -gz, -gx],
             }
         } else {
             RawImuSample {
+                valid: true,
                 accel_g: [-ay, az, -ax],
                 gyro_rads: [-gy, gz, -gx],
             }
@@ -206,8 +360,10 @@ pub fn parse_report_0x30(
     };
 
     Some(ParsedJoyConPacket {
-        stick_x: norm_axis(raw_x),
-        stick_y: norm_axis(raw_y),
+        raw_stick_x: raw_x,
+        raw_stick_y: raw_y,
+        stick_x,
+        stick_y,
         trigger,
         grip,
         btn_primary,

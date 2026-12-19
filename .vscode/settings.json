@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "C:/Users/Administrator/Downloads/VR-Proyect/cpp/steam_driver"
+    "cmake.sourceDirectory": "C:/Users/Administrator/Downloads/VR-Proyect/cpp/steam_driver",
+    "cmake.ignoreCMakeListsMissing": true
 }

@@ -4,8 +4,8 @@ pub mod imu_fusion;
 
 use arm_kinematics::estimate_hand_position;
 use hid_driver::{
-    initialize_joycon, parse_report_0x30, send_rumble, ImuCalibration, JOYCON_L_PID, JOYCON_R_PID,
-    NINTENDO_VID,
+    initialize_joycon, parse_report_0x30, send_rumble, wake_imu_nonblocking, JoyConCalibration,
+    JOYCON_L_PID, JOYCON_R_PID, NINTENDO_VID,
 };
 use hidapi::{HidApi, HidDevice};
 use imu_fusion::ImuFusion;
@@ -47,15 +47,21 @@ impl Default for HandSnapshot {
 struct ActiveJoyCon {
     dev: HidDevice,
     pkt_num: u8,
-    cal: ImuCalibration,
+    cal: JoyConCalibration,
     fusion: ImuFusion,
     last_packet_at: Instant,
+    last_valid_imu_at: Option<Instant>,
+    last_keepalive_at: Instant,
+    consecutive_zero_imu: u32,
     was_recenter_pressed: bool,
     rumble_stop_at: Option<Instant>,
+    stick_warmup_samples: u32,
+    stick_warmup_sum: [f32; 2],
+    initial_yaw_synced: bool,
 }
 
 pub struct JoyConManager {
-    hands: [Mutex<HandSnapshot>; 2], // 0 = Izquierda, 1 = Derecha
+    hands: [Mutex<HandSnapshot>; 2],
     pending_haptic: [Mutex<Option<f32>>; 2],
     head_rot_ref: Mutex<[f64; 4]>,
 }
@@ -87,7 +93,6 @@ impl JoyConManager {
         }
     }
 
-    /// Devuelve rotación + posición cinemática 3D calculada respecto a la pose actual del iPhone
     pub fn controller_pose_and_inputs(
         &self,
         hand_idx: usize,
@@ -121,7 +126,6 @@ impl JoyConManager {
         let mut buf = [0u8; 64];
 
         loop {
-            // 1. Hot-plug: cada 2 segundos busca Joy-Cons faltantes conectados por Bluetooth
             if (devices[0].is_none() || devices[1].is_none())
                 && last_scan.elapsed() >= Duration::from_secs(2)
             {
@@ -130,23 +134,22 @@ impl JoyConManager {
                     if devices[idx].is_none() {
                         if let Ok(dev) = api.open(NINTENDO_VID, pid) {
                             let mut pkt_num = 0u8;
-                            let cal = initialize_joycon(&dev, &mut pkt_num);
-                            let mut fusion = ImuFusion::new();
-                            let head_rot = self
-                                .head_rot_ref
-                                .lock()
-                                .map(|g| *g)
-                                .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                            fusion.recenter_to_head(head_rot);
-
+                            let cal = initialize_joycon(&dev, &mut pkt_num, idx == 1);
+                            let now = Instant::now();
                             devices[idx] = Some(ActiveJoyCon {
                                 dev,
                                 pkt_num,
                                 cal,
-                                fusion,
-                                last_packet_at: Instant::now(),
+                                fusion: ImuFusion::new(),
+                                last_packet_at: now,
+                                last_valid_imu_at: None,
+                                last_keepalive_at: now,
+                                consecutive_zero_imu: 0,
                                 was_recenter_pressed: false,
                                 rumble_stop_at: None,
+                                stick_warmup_samples: 0,
+                                stick_warmup_sum: [0.0, 0.0],
+                                initial_yaw_synced: false,
                             });
                         }
                     }
@@ -154,14 +157,18 @@ impl JoyConManager {
                 last_scan = Instant::now();
             }
 
-            // 2. Drena todos los paquetes HID de ambos Joy-Cons sin bloquear
             let mut any_activity = false;
             for idx in 0..2 {
                 let is_right = idx == 1;
                 let mut disconnected = false;
 
                 if let Some(jc) = devices[idx].as_mut() {
-                    // Procesa vibración solicitada por SteamVR
+                    // Keep-alive preventivo cada 4s para que los Joy-Cons compatibles nunca apaguen el giroscopio en reposo
+                    if jc.last_keepalive_at.elapsed() >= Duration::from_secs(4) {
+                        wake_imu_nonblocking(&jc.dev, &mut jc.pkt_num);
+                        jc.last_keepalive_at = Instant::now();
+                    }
+
                     if let Ok(mut hap) = self.pending_haptic[idx].lock() {
                         if let Some(amp) = hap.take() {
                             send_rumble(&jc.dev, &mut jc.pkt_num, amp);
@@ -175,19 +182,86 @@ impl JoyConManager {
                         }
                     }
 
-                    // Lee paquetes acumulados
                     loop {
                         match jc.dev.read(&mut buf) {
-                            Ok(len) if len >= 49 => {
+                            Ok(0) => break,
+                            Ok(len) => {
                                 any_activity = true;
-                                jc.last_packet_at = Instant::now();
-                                if let Some(parsed) = parse_report_0x30(&buf[..len], is_right, &jc.cal) {
-                                    // Procesa las 3 sub-muestras a 5 ms cada una (200 Hz efectivos)
-                                    for sample in &parsed.imu_samples {
-                                        jc.fusion.update(sample.accel_g, sample.gyro_rads, 0.005);
+                                let now = Instant::now();
+                                jc.last_packet_at = now;
+
+                                // Si el mando cayó a modo básico 0x3F (< 49 bytes), lo regresamos a 0x30 + IMU activo
+                                if buf[0] == 0x3F || len < 49 {
+                                    wake_imu_nonblocking(&jc.dev, &mut jc.pkt_num);
+                                    jc.last_keepalive_at = now;
+                                    continue;
+                                }
+
+                                if let Some(parsed) =
+                                    parse_report_0x30(&buf[..len], is_right, &jc.cal)
+                                {
+                                    if jc.stick_warmup_samples < 24 {
+                                        if (900..=3200).contains(&parsed.raw_stick_x)
+                                            && (900..=3200).contains(&parsed.raw_stick_y)
+                                        {
+                                            jc.stick_warmup_sum[0] += parsed.raw_stick_x as f32;
+                                            jc.stick_warmup_sum[1] += parsed.raw_stick_y as f32;
+                                            jc.stick_warmup_samples += 1;
+                                            if jc.stick_warmup_samples == 24 {
+                                                jc.cal.stick.center_x =
+                                                    jc.stick_warmup_sum[0] / 24.0;
+                                                jc.cal.stick.center_y =
+                                                    jc.stick_warmup_sum[1] / 24.0;
+                                            }
+                                        }
                                     }
 
-                                    // Botón Home / Capture (flanco de subida) -> Recentra frente al iPhone
+                                    let valid_count =
+                                        parsed.imu_samples.iter().filter(|s| s.valid).count();
+
+                                    if valid_count > 0 {
+                                        jc.consecutive_zero_imu = 0;
+                                        let pkt_dt = jc
+                                            .last_valid_imu_at
+                                            .map(|prev| {
+                                                now.duration_since(prev)
+                                                    .as_secs_f32()
+                                                    .clamp(0.003, 0.045)
+                                            })
+                                            .unwrap_or(0.015);
+                                        jc.last_valid_imu_at = Some(now);
+
+                                        let sub_dt = pkt_dt / (valid_count as f32);
+                                        for sample in &parsed.imu_samples {
+                                            if sample.valid {
+                                                jc.fusion.update(
+                                                    sample.accel_g,
+                                                    sample.gyro_rads,
+                                                    sub_dt,
+                                                );
+                                            }
+                                        }
+
+                                        if !jc.initial_yaw_synced {
+                                            let head_rot = self
+                                                .head_rot_ref
+                                                .lock()
+                                                .map(|g| *g)
+                                                .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                                            jc.fusion.recenter_to_head(head_rot);
+                                            jc.initial_yaw_synced = true;
+                                        }
+                                    } else {
+                                        // Detecta si el Joy-Con durmió su giroscopio al dejar las manos quietas y lo despierta en < 150ms
+                                        jc.consecutive_zero_imu =
+                                            jc.consecutive_zero_imu.saturating_add(1);
+                                        if jc.consecutive_zero_imu >= 8 {
+                                            wake_imu_nonblocking(&jc.dev, &mut jc.pkt_num);
+                                            jc.consecutive_zero_imu = 0;
+                                            jc.last_keepalive_at = now;
+                                        }
+                                    }
+
                                     if parsed.btn_recenter && !jc.was_recenter_pressed {
                                         let head_rot = self
                                             .head_rot_ref
@@ -195,6 +269,12 @@ impl JoyConManager {
                                             .map(|g| *g)
                                             .unwrap_or([1.0, 0.0, 0.0, 0.0]);
                                         jc.fusion.recenter_to_head(head_rot);
+                                        if (900..=3200).contains(&parsed.raw_stick_x)
+                                            && (900..=3200).contains(&parsed.raw_stick_y)
+                                        {
+                                            jc.cal.stick.center_x = parsed.raw_stick_x as f32;
+                                            jc.cal.stick.center_y = parsed.raw_stick_y as f32;
+                                        }
                                     }
                                     jc.was_recenter_pressed = parsed.btn_recenter;
 
@@ -214,7 +294,6 @@ impl JoyConManager {
                                     }
                                 }
                             }
-                            Ok(_) => break,
                             Err(_) => {
                                 disconnected = true;
                                 break;
@@ -222,8 +301,7 @@ impl JoyConManager {
                         }
                     }
 
-                    // Si pasan 3 segundos sin paquetes Bluetooth, marcamos desconectado para reconectar limpio
-                    if jc.last_packet_at.elapsed() > Duration::from_secs(3) {
+                    if jc.last_packet_at.elapsed() > Duration::from_secs(4) {
                         disconnected = true;
                     }
                 }
