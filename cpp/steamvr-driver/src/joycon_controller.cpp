@@ -9,7 +9,6 @@ vr::EVRInitError JoyConControllerDriver::Activate(uint32_t unObjectId) {
     m_objectId = unObjectId;
     vr::PropertyContainerHandle_t props = vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
 
-    // 1. Nos identificamos ante SteamVR como mandos Oculus Touch oficiales (Izquierdo o Derecho)
     vr::VRProperties()->SetStringProperty(props, vr::Prop_ControllerType_String, "oculus_touch");
     vr::VRProperties()->SetStringProperty(props, vr::Prop_InputProfilePath_String, "{oculus}/input/touch_profile.json");
     vr::VRProperties()->SetStringProperty(props, vr::Prop_ManufacturerName_String, "Oculus");
@@ -30,7 +29,6 @@ vr::EVRInitError JoyConControllerDriver::Activate(uint32_t unObjectId) {
     );
     vr::VRProperties()->SetUint64Property(props, vr::Prop_CurrentUniverseId_Uint64, 2);
 
-    // 2. Creamos los canales de botones, touches y ejes que espera touch_profile.json
     auto* input = vr::VRDriverInput();
     if (m_isRight) {
         input->CreateBooleanComponent(props, "/input/a/click", &m_btnPrimary);
@@ -46,6 +44,7 @@ vr::EVRInitError JoyConControllerDriver::Activate(uint32_t unObjectId) {
     input->CreateBooleanComponent(props, "/input/system/click", &m_btnSystem);
     input->CreateBooleanComponent(props, "/input/joystick/click", &m_btnStick);
     input->CreateBooleanComponent(props, "/input/joystick/touch", &m_btnStickTouch);
+    input->CreateBooleanComponent(props, "/input/thumbrest/touch", &m_thumbrestTouch);
 
     input->CreateScalarComponent(props, "/input/joystick/x", &m_stickX,
                                  vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
@@ -127,24 +126,34 @@ void JoyConControllerDriver::RunFrame() {
     }
 
     auto* input = vr::VRDriverInput();
+    bool triggerPressed = st.trigger > 0.5f;
+    bool gripPressed = st.grip > 0.5f;
+
     input->UpdateBooleanComponent(m_btnPrimary, st.btn_primary, 0.0);
     input->UpdateBooleanComponent(m_btnPrimaryTouch, st.btn_primary, 0.0);
     input->UpdateBooleanComponent(m_btnSecondary, st.btn_secondary, 0.0);
     input->UpdateBooleanComponent(m_btnSecondaryTouch, st.btn_secondary, 0.0);
     input->UpdateBooleanComponent(m_btnSystem, st.btn_system, 0.0);
 
-    bool stickActive = st.btn_stick || std::fabs(st.stick_x) > 0.05f || std::fabs(st.stick_y) > 0.05f;
+    // IMPORTANTE PARA VRCHAT:
+    // En Oculus Touch, si TODOS los sensores capacitivos (/touch) están en false, VRChat activa
+    // el gesto "HandOpen" (Gesture = 2), que en casi todos los avatares cambia la cara a ojos
+    // cerrados y boca abierta. Al mantener pulgar e índice en reposo capacitivo (true por defecto),
+    // el avatar permanece en estado Neutral (Gesture = 0 = expresión facial normal).
+    // Si presionas solo Grip (L/R) sin Trigger, soltamos trigger/touch para hacer el gesto de Apuntar (Point).
+    bool restingThumbTouch = true;
+    bool restingIndexTouch = !gripPressed || triggerPressed;
+
     input->UpdateBooleanComponent(m_btnStick, st.btn_stick, 0.0);
-    input->UpdateBooleanComponent(m_btnStickTouch, stickActive, 0.0);
+    input->UpdateBooleanComponent(m_btnStickTouch, restingThumbTouch, 0.0);
+    input->UpdateBooleanComponent(m_thumbrestTouch, restingThumbTouch, 0.0);
     input->UpdateScalarComponent(m_stickX, st.stick_x, 0.0);
     input->UpdateScalarComponent(m_stickY, st.stick_y, 0.0);
 
-    bool triggerPressed = st.trigger > 0.5f;
     input->UpdateScalarComponent(m_triggerVal, st.trigger, 0.0);
     input->UpdateBooleanComponent(m_triggerClick, triggerPressed, 0.0);
-    input->UpdateBooleanComponent(m_triggerTouch, triggerPressed, 0.0);
+    input->UpdateBooleanComponent(m_triggerTouch, restingIndexTouch, 0.0);
 
-    bool gripPressed = st.grip > 0.5f;
     input->UpdateScalarComponent(m_gripVal, st.grip, 0.0);
     input->UpdateBooleanComponent(m_gripTouch, gripPressed, 0.0);
 }

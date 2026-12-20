@@ -14,6 +14,7 @@ private:
     vr::VRInputComponentHandle_t m_btnSystem = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_btnStick = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_btnStickTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_thumbrestTouch = vr::k_ulInvalidInputComponentHandle;
 
     vr::VRInputComponentHandle_t m_stickX = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_stickY = vr::k_ulInvalidInputComponentHandle;

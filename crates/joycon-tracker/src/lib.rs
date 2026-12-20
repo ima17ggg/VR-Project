@@ -9,6 +9,7 @@ use hid_driver::{
 };
 use hidapi::{HidApi, HidDevice};
 use imu_fusion::ImuFusion;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -64,6 +65,7 @@ pub struct JoyConManager {
     hands: [Mutex<HandSnapshot>; 2],
     pending_haptic: [Mutex<Option<f32>>; 2],
     head_rot_ref: Mutex<[f64; 4]>,
+    head_recenter_requested: AtomicBool,
 }
 
 impl JoyConManager {
@@ -75,6 +77,7 @@ impl JoyConManager {
             ],
             pending_haptic: [Mutex::new(None), Mutex::new(None)],
             head_rot_ref: Mutex::new([1.0, 0.0, 0.0, 0.0]),
+            head_recenter_requested: AtomicBool::new(false),
         });
 
         let worker = Arc::clone(&mgr);
@@ -83,6 +86,10 @@ impl JoyConManager {
             .spawn(move || worker.poll_loop());
 
         mgr
+    }
+
+    pub fn take_head_recenter_request(&self) -> bool {
+        self.head_recenter_requested.swap(false, Ordering::Relaxed)
     }
 
     pub fn request_haptic(&self, hand_idx: usize, amplitude: f32) {
@@ -263,6 +270,7 @@ impl JoyConManager {
                                     }
 
                                     if parsed.btn_recenter && !jc.was_recenter_pressed {
+                                        self.head_recenter_requested.store(true, Ordering::Relaxed);
                                         let head_rot = self
                                             .head_rot_ref
                                             .lock()

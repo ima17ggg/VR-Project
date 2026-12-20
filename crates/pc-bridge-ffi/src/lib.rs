@@ -67,6 +67,13 @@ pub extern "C" fn vr_bridge_init(port: u16) -> bool {
 /// Obtiene la última pose 6DoF enviada por ARKit desde el iPhone.
 #[no_mangle]
 pub extern "C" fn vr_bridge_get_head_pose() -> HeadPoseC {
+    if let Some(mgr) = JOYCONS.get() {
+        if mgr.take_head_recenter_request() {
+            if let Some(s) = STREAMER.get() {
+                s.reset_head_origin();
+            }
+        }
+    }
     STREAMER
         .get()
         .map(|s| s.latest_head_pose())

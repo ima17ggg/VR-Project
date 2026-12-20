@@ -4,10 +4,66 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vr_protocol::{HeadPose6DoF, VideoChunkHeader, MAX_VIDEO_CHUNK_PAYLOAD};
 
+/// Estabilizador de posición 6DoF contra pérdida de cámara en ARKit (cuando el iPhone está dentro
+/// de una carcasa VR con la cámara tapada o jugando sentado frente al escritorio).
+struct PositionStabilizer {
+    base_height: f64,
+    prev_raw: Option<[f64; 3]>,
+    local_offset: [f64; 3],
+}
+
+impl PositionStabilizer {
+    fn new(base_height: f64) -> Self {
+        Self {
+            base_height,
+            prev_raw: None,
+            local_offset: [0.0; 3],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.local_offset = [0.0; 3];
+    }
+
+    fn filter(&mut self, raw_pos: [f64; 3]) -> [f64; 3] {
+        if !raw_pos[0].is_finite() || !raw_pos[1].is_finite() || !raw_pos[2].is_finite() {
+            return [0.0, self.base_height, 0.0];
+        }
+
+        if let Some(prev) = self.prev_raw {
+            let dx = raw_pos[0] - prev[0];
+            let dy = raw_pos[1] - prev[1];
+            let dz = raw_pos[2] - prev[2];
+            let step_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+
+            // Ignora saltos bruscos (> 4.5 cm en un solo paquete de 16ms) causados por pérdida óptica de ARKit
+            if step_dist < 0.045 {
+                self.local_offset[0] += dx;
+                self.local_offset[1] += dy;
+                self.local_offset[2] += dz;
+            }
+        }
+        self.prev_raw = Some(raw_pos);
+
+        // Resorte suave anti-deriva: permite inclinarte y asomarte con naturalidad, pero absorbe la deriva
+        // continua del acelerómetro cuando la carcasa VR tapa la cámara trasera del iPhone.
+        self.local_offset[0] = (self.local_offset[0] * 0.994).clamp(-0.65, 0.65);
+        self.local_offset[1] = (self.local_offset[1] * 0.985).clamp(-0.38, 0.22);
+        self.local_offset[2] = (self.local_offset[2] * 0.994).clamp(-0.65, 0.65);
+
+        [
+            self.local_offset[0],
+            self.base_height + self.local_offset[1],
+            self.local_offset[2],
+        ]
+    }
+}
+
 pub struct UdpStreamer {
     socket: UdpSocket,
     ios_addr: Mutex<Option<SocketAddr>>,
     latest_pose: Mutex<HeadPose6DoF>,
+    stabilizer: Mutex<PositionStabilizer>,
 }
 
 impl UdpStreamer {
@@ -15,10 +71,15 @@ impl UdpStreamer {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
         socket.set_nonblocking(false)?;
 
+        let base_height = 1.45;
         let streamer = Arc::new(Self {
             socket,
             ios_addr: Mutex::new(None),
-            latest_pose: Mutex::new(HeadPose6DoF::default()),
+            latest_pose: Mutex::new(HeadPose6DoF {
+                pos: [0.0, base_height, 0.0],
+                rot: [1.0, 0.0, 0.0, 0.0],
+            }),
+            stabilizer: Mutex::new(PositionStabilizer::new(base_height)),
         });
 
         let rx_streamer = Arc::clone(&streamer);
@@ -29,6 +90,15 @@ impl UdpStreamer {
         Ok(streamer)
     }
 
+    pub fn reset_head_origin(&self) {
+        if let Ok(mut stab) = self.stabilizer.lock() {
+            stab.reset();
+        }
+        if let Ok(mut pose) = self.latest_pose.lock() {
+            pose.pos = [0.0, 1.45, 0.0];
+        }
+    }
+
     fn recv_loop(&self) {
         let mut buf = [0u8; 256];
         while let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) {
@@ -37,10 +107,6 @@ impl UdpStreamer {
             }
 
             if let Some(mut pose) = HeadPose6DoF::from_le_bytes(&buf[..len]) {
-                // Compatibilidad automatica con el .ipa v1 (56 bytes) ya instalado en el iPhone:
-                // ARKit ya entrega frame.camera.transform en Landscape Right (+X der, +Y arriba, -Z frente),
-                // por lo que deshacemos la rotacion extra de -90 grados en Z multiplicando por q_z(+90 grados).
-                // Los builds v2+ envian un byte 57 (version = 2) ya sin ese offset.
                 let is_v1_packet = len == HeadPose6DoF::WIRE_SIZE;
                 if is_v1_packet {
                     let [w, x, y, z] = pose.rot;
@@ -51,6 +117,11 @@ impl UdpStreamer {
                         (y - x) * s,
                         (w + z) * s,
                     ];
+                }
+
+                // Estabiliza X/Y/Z para que el avatar jamás salga volando por el techo
+                if let Ok(mut stab) = self.stabilizer.lock() {
+                    pose.pos = stab.filter(pose.pos);
                 }
 
                 if let Ok(mut pose_guard) = self.latest_pose.lock() {
@@ -97,8 +168,6 @@ impl UdpStreamer {
 
             let _ = self.socket.send_to(&packet, target_addr);
 
-            // Micro-espaciado cada 8 paquetes en frames grandes (keyframes IDR) para no saturar
-            // la cola Wi-Fi del router ni el buffer UDP de iOS.
             if idx > 0 && idx % 8 == 0 {
                 let pause_start = Instant::now();
                 while pause_start.elapsed() < Duration::from_micros(25) {
