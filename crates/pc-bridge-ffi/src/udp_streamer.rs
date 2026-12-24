@@ -67,12 +67,31 @@ pub struct UdpStreamer {
     ios_addr: Mutex<Option<SocketAddr>>,
     latest_pose: Mutex<HeadPose6DoF>,
     stabilizer: Mutex<PositionStabilizer>,
+    discovery_reply: Vec<u8>,
 }
 
 impl UdpStreamer {
     pub fn bind_and_start(port: u16) -> Result<Arc<Self>, std::io::Error> {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
         socket.set_nonblocking(false)?;
+
+        let pc_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "SteamVR-PC".to_string());
+        let clean_name: String = pc_name
+            .chars()
+            .filter(|&c| c != '|' && c != '\n' && c != '\r')
+            .take(48)
+            .collect();
+        let final_name = if clean_name.trim().is_empty() {
+            "SteamVR-PC"
+        } else {
+            clean_name.trim()
+        };
+
+        let mut discovery_reply = Vec::with_capacity(DISCOVERY_RES_MAGIC.len() + final_name.len());
+        discovery_reply.extend_from_slice(DISCOVERY_RES_MAGIC);
+        discovery_reply.extend_from_slice(final_name.as_bytes());
 
         let base_height = 1.45;
         let streamer = Arc::new(Self {
@@ -83,6 +102,7 @@ impl UdpStreamer {
                 rot: [1.0, 0.0, 0.0, 0.0],
             }),
             stabilizer: Mutex::new(PositionStabilizer::new(base_height)),
+            discovery_reply,
         });
 
         let rx_streamer = Arc::clone(&streamer);
@@ -105,11 +125,11 @@ impl UdpStreamer {
     fn recv_loop(&self) {
         let mut buf = [0u8; 256];
         while let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) {
-            // Responde al ping de auto-descubrimiento del iPhone sin alterar el socket activo de video
+            // Responde al ping de auto-descubrimiento con el nombre de esta PC (COMPUTERNAME)
             if len >= DISCOVERY_REQ_MAGIC.len()
                 && &buf[..DISCOVERY_REQ_MAGIC.len()] == DISCOVERY_REQ_MAGIC
             {
-                let _ = self.socket.send_to(DISCOVERY_RES_MAGIC, src_addr);
+                let _ = self.socket.send_to(&self.discovery_reply, src_addr);
                 continue;
             }
 

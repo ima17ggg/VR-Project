@@ -5,7 +5,7 @@
 
 typedef void (*VideoFrameCallback)(const uint8_t* data, size_t len, bool is_keyframe);
 
-bool ios_client_discover_pc(uint16_t port, uint32_t timeout_ms, char* out_ip_buf, size_t buf_len);
+int32_t ios_client_discover_pcs(uint16_t port, uint32_t timeout_ms, char* out_list_buf, size_t buf_len);
 bool ios_client_connect(const char* pc_ip, uint16_t port, VideoFrameCallback on_video_frame);
 void ios_client_send_pose(
     double px,

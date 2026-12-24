@@ -1,6 +1,18 @@
 import SwiftUI
 import MetalKit
 
+struct DiscoveredPC: Identifiable, Equatable {
+    let name: String
+    let ip: String
+    var id: String { ip }
+}
+
+enum DiscoveryState: Equatable {
+    case searching
+    case found([DiscoveredPC])
+    case notFound
+}
+
 struct MetalVRView: UIViewRepresentable {
     func makeCoordinator() -> Holder {
         Holder()
@@ -25,46 +37,86 @@ struct MetalVRView: UIViewRepresentable {
 }
 
 struct ConnectionView: View {
-    let discoveredIP: String?
-    let isSearching: Bool
-    @Binding var manualIP: String
-    @Binding var errorMessage: String?
-    var onOneTapConnect: () -> Void
-    var onManualConnect: () -> Void
-
-    @State private var showManualEntry = false
+    let state: DiscoveryState
+    let errorMessage: String?
+    var onSelectPC: (DiscoveredPC) -> Void
+    var onRetrySearch: () -> Void
 
     var body: some View {
-        VStack(spacing: 20) {
-            Text("SteamVR iOS Streamer")
+        VStack(spacing: 22) {
+            Text("SteamVR")
                 .font(.title2)
                 .bold()
 
-            // Estado en vivo del auto-descubrimiento en la red Wi-Fi
-            if let ip = discoveredIP {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 10, height: 10)
-                    Text("PC con SteamVR encontrada (\(ip))")
-                        .font(.subheadline)
-                        .foregroundColor(.green)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.green.opacity(0.12))
-                .cornerRadius(20)
-            } else if isSearching {
-                HStack(spacing: 10) {
+            switch state {
+            case .searching:
+                VStack(spacing: 14) {
                     ProgressView()
-                    Text("Buscando PC con SteamVR en tu Wi-Fi...")
-                        .font(.subheadline)
+                        .controlSize(.large)
+                    Text("Buscando PCs con SteamVR abierto...")
+                        .font(.headline)
                         .foregroundColor(.secondary)
                 }
-            } else {
-                Text("Abre SteamVR en tu PC (conectada al mismo Wi-Fi)")
-                    .font(.footnote)
+                .padding(.vertical, 12)
+
+            case .found(let pcs):
+                Text("Selecciona tu PC para entrar al visor:")
+                    .font(.subheadline)
                     .foregroundColor(.secondary)
+
+                VStack(spacing: 12) {
+                    ForEach(pcs) { pc in
+                        Button(action: { onSelectPC(pc) }) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.title3)
+                                Text(pc.name)
+                                    .font(.headline)
+                            }
+                            .frame(minWidth: 240)
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 20)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    }
+                }
+
+                Button(action: onRetrySearch) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                        Text("Buscar de nuevo")
+                    }
+                    .font(.footnote)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .padding(.top, 4)
+
+            case .notFound:
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 34))
+                        .foregroundColor(.secondary)
+                    Text("No encontrado")
+                        .font(.headline)
+                    Text("Asegúrate de tener SteamVR abierto en tu PC en la misma red Wi-Fi.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                }
+
+                Button(action: onRetrySearch) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.clockwise")
+                        Text("Volver a buscar")
+                            .font(.headline)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
             }
 
             if let err = errorMessage {
@@ -72,43 +124,6 @@ struct ConnectionView: View {
                     .font(.caption)
                     .foregroundColor(.red)
                     .multilineTextAlignment(.center)
-            }
-
-            // Botón único principal: si ya detectó la PC entra directo; si no, la busca y conecta automáticamente
-            Button(action: onOneTapConnect) {
-                HStack(spacing: 10) {
-                    Image(systemName: "play.fill")
-                    Text(discoveredIP != nil ? "Conectar y Entrar en VR" : "Buscar PC y Conectar")
-                        .font(.headline)
-                }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 10)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(isSearching && discoveredIP == nil)
-
-            // Opción manual plegada por si alguna vez se usa red distinta / cable USB
-            Button(showManualEntry ? "Ocultar IP manual" : "Ingresar IP manualmente") {
-                showManualEntry.toggle()
-            }
-            .font(.caption)
-            .foregroundColor(.secondary)
-
-            if showManualEntry {
-                HStack(spacing: 10) {
-                    TextField("Ej. 192.168.100.11", text: $manualIP)
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled(true)
-                        .textInputAutocapitalization(.never)
-                        .frame(maxWidth: 200)
-
-                    Button("Conectar IP") {
-                        onManualConnect()
-                    }
-                    .buttonStyle(.bordered)
-                }
             }
         }
         .padding()
