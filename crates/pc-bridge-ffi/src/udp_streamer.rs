@@ -2,7 +2,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use vr_protocol::{HeadPose6DoF, VideoChunkHeader, MAX_VIDEO_CHUNK_PAYLOAD};
+use vr_protocol::{
+    HeadPose6DoF, VideoChunkHeader, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC,
+    MAX_VIDEO_CHUNK_PAYLOAD,
+};
 
 /// Estabilizador de posición 6DoF contra pérdida de cámara en ARKit (cuando el iPhone está dentro
 /// de una carcasa VR con la cámara tapada o jugando sentado frente al escritorio).
@@ -102,6 +105,14 @@ impl UdpStreamer {
     fn recv_loop(&self) {
         let mut buf = [0u8; 256];
         while let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) {
+            // Responde al ping de auto-descubrimiento del iPhone sin alterar el socket activo de video
+            if len >= DISCOVERY_REQ_MAGIC.len()
+                && &buf[..DISCOVERY_REQ_MAGIC.len()] == DISCOVERY_REQ_MAGIC
+            {
+                let _ = self.socket.send_to(DISCOVERY_RES_MAGIC, src_addr);
+                continue;
+            }
+
             if let Ok(mut addr_guard) = self.ios_addr.lock() {
                 *addr_guard = Some(src_addr);
             }

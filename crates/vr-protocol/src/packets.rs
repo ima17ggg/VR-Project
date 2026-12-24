@@ -1,6 +1,10 @@
 /// Puerto UDP por defecto para video (PC -> iOS) y telemetría 6DoF (iOS -> PC).
 pub const DEFAULT_UDP_PORT: u16 = 9944;
 
+/// Mensajes mágicos UDP para auto-descubrimiento de la IP de la PC en la red local (LAN).
+pub const DISCOVERY_REQ_MAGIC: &[u8; 12] = b"SVRJ_DISC_V1";
+pub const DISCOVERY_RES_MAGIC: &[u8; 12] = b"SVRJ_HERE_V1";
+
 /// Tamaño máximo de carga útil por paquete UDP para evitar fragmentación IP en Wi-Fi (MTU 1500).
 pub const MAX_VIDEO_CHUNK_PAYLOAD: usize = 1400;
 
