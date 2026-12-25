@@ -2,20 +2,20 @@
 """
 PC Webcam Optical Hand & 31-Bone Skeleton Tracker para VR-Proyect (SteamVR).
 
-Captura tus dos manos en tiempo real con la cámara de tu PC usando MediaPipe Tasks
-(HandLandmarker), calcula posición 6DoF, rotación 3D de muñeca, las 15 flexiones
-individuales de cada falange, las 5 aperturas laterales (splay) y gestos VR, y los
-envía por UDP local (127.0.0.1:9944) directo a `driver_iosjoycon.dll`.
+Optimizado para Logitech C922 Pro Stream Webcam (1280x720 @ 60 FPS MJPEG panorámico 16:9).
+Auto-detecta por nombre la C922 / cámara USB externa (ignorando la cámara integrada y OBS Virtual Camera).
 
 Controles en la ventana de vista previa:
   [Q] o [ESC] : Salir
   [R]         : Recentrar el punto neutro de tus manos frente a la cámara
-  [H]         : Invertir Mano Izquierda <-> Derecha (por si tu webcam ya viene espejada)
+  [H]         : Invertir Mano Izquierda <-> Derecha
+  [C]         : Cambiar entre cámaras físicas conectadas
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import math
 import os
 import socket
@@ -63,8 +63,177 @@ FINGER_CHAINS = [
     (0, 17, 18, 19, 20), # Meñique
 ]
 
-# Ángulos neutros de separación lateral de cada dedo en el plano de la palma (radianes)
 NEUTRAL_SPLAY_ANGLES = [-0.58, -0.20, 0.0, 0.17, 0.34]
+
+
+# ---------------------------------------------------------------------------
+# Enumeración nativa DirectShow (Windows) para elegir automáticamente la C922
+# ---------------------------------------------------------------------------
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_ulong),
+        ("Data2", ctypes.c_ushort),
+        ("Data3", ctypes.c_ushort),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _VARIANT(ctypes.Structure):
+    _fields_ = [
+        ("vt", ctypes.c_ushort),
+        ("wReserved1", ctypes.c_ushort),
+        ("wReserved2", ctypes.c_ushort),
+        ("wReserved3", ctypes.c_ushort),
+        ("bstrVal", ctypes.c_wchar_p),
+        ("pad", ctypes.c_ulonglong),
+    ]
+
+
+def list_dshow_cameras() -> list[str]:
+    if os.name != "nt":
+        return []
+    try:
+        ole32 = ctypes.windll.ole32
+        oleaut32 = ctypes.windll.oleaut32
+        ole32.CoInitializeEx(None, 0)
+
+        clsid_dev_enum = _GUID(
+            0x62BE5D10, 0x60EB, 0x11D0,
+            (ctypes.c_ubyte * 8)(0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86),
+        )
+        iid_dev_enum = _GUID(
+            0x29840822, 0x5B84, 0x11D0,
+            (ctypes.c_ubyte * 8)(0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86),
+        )
+        clsid_video_cat = _GUID(
+            0x860BB310, 0x5D01, 0x11D0,
+            (ctypes.c_ubyte * 8)(0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86),
+        )
+        iid_prop_bag = _GUID(
+            0x55272A00, 0x42CB, 0x11CE,
+            (ctypes.c_ubyte * 8)(0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51),
+        )
+
+        p_dev_enum = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid_dev_enum), None, 1,
+            ctypes.byref(iid_dev_enum), ctypes.byref(p_dev_enum),
+        )
+        if hr != 0 or not p_dev_enum:
+            return []
+
+        vt = ctypes.cast(
+            ctypes.cast(p_dev_enum, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        create_enum = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_ulong,
+        )(vt[3])
+        release_dev = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])
+
+        p_enum = ctypes.c_void_p()
+        hr = create_enum(p_dev_enum, ctypes.byref(clsid_video_cat), ctypes.byref(p_enum), 0)
+        release_dev(p_dev_enum)
+        if hr != 0 or not p_enum:
+            return []
+
+        enum_vt = ctypes.cast(
+            ctypes.cast(p_enum, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        next_fn = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_ulong),
+        )(enum_vt[3])
+        release_enum = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(enum_vt[2])
+
+        names: list[str] = []
+        while True:
+            p_mon = ctypes.c_void_p()
+            fetched = ctypes.c_ulong(0)
+            if next_fn(p_enum, 1, ctypes.byref(p_mon), ctypes.byref(fetched)) != 0 or fetched.value == 0:
+                break
+            mon_vt = ctypes.cast(
+                ctypes.cast(p_mon, ctypes.POINTER(ctypes.c_void_p))[0],
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            bind_storage = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+            )(mon_vt[9])
+            release_mon = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(mon_vt[2])
+
+            p_bag = ctypes.c_void_p()
+            friendly = f"Camera {len(names)}"
+            if bind_storage(p_mon, None, None, ctypes.byref(iid_prop_bag), ctypes.byref(p_bag)) == 0 and p_bag:
+                bag_vt = ctypes.cast(
+                    ctypes.cast(p_bag, ctypes.POINTER(ctypes.c_void_p))[0],
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                read_fn = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_wchar_p,
+                    ctypes.POINTER(_VARIANT), ctypes.c_void_p,
+                )(bag_vt[3])
+                release_bag = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(bag_vt[2])
+                var = _VARIANT()
+                var.vt = 0
+                if read_fn(p_bag, "FriendlyName", ctypes.byref(var), None) == 0 and var.bstrVal:
+                    friendly = var.bstrVal
+                    oleaut32.VariantClear(ctypes.byref(var))
+                release_bag(p_bag)
+            release_mon(p_mon)
+            names.append(friendly)
+
+        release_enum(p_enum)
+        return names
+    except Exception:
+        return []
+
+
+def auto_select_camera(cam_names: list[str]) -> int:
+    """Prioriza C922 / Logitech / cámara USB externa sobre Integrated Webcam y OBS Virtual Camera."""
+    if not cam_names:
+        return 0
+
+    best_idx = 0
+    best_score = -999
+    for idx, name in enumerate(cam_names):
+        low = name.lower()
+        if "virtual" in low or "obs" in low:
+            score = -100
+        elif "c922" in low or "c920" in low or "brio" in low or "streamcam" in low:
+            score = 100
+        elif "logi" in low or "elgato" in low or "razer" in low:
+            score = 80
+        elif "integrated" in low or "built-in" in low or "front" in low:
+            score = 10
+        else:
+            score = 50
+
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def open_camera_high_fps(cam_idx: int, width: int, height: int) -> cv2.VideoCapture:
+    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(cam_idx, backend)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(cam_idx)
+    if not cap.isOpened():
+        return cap
+
+    # IMPORTANTE EN DIRECTSHOW + LOGITECH C922:
+    # Configurar resolución y 60 FPS PRIMERO, y aplicar FOURCC=MJPG AL FINAL.
+    # Si MJPG se pone antes de WIDTH/HEIGHT, DirectShow lo resetea a YUY2 (cayendo a 10 FPS).
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, 60)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
 
 
 def ensure_model(model_path: Path) -> Path:
@@ -85,7 +254,6 @@ def normalize(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
 
 
 def rotmat_to_quat_wxyz(m: np.ndarray) -> tuple[float, float, float, float]:
-    """Convierte matriz de rotación 3x3 (columnas = ejes X, Y, Z) a cuaternión unitario (w, x, y, z)."""
     tr = float(m[0, 0] + m[1, 1] + m[2, 2])
     if tr > 0.0:
         s = math.sqrt(tr + 1.0) * 2.0
@@ -170,38 +338,32 @@ def compute_hand_data(
     gesture_state: HandGestureState,
     center_offset: np.ndarray,
     fov_scale: float,
+    aspect_ratio: float,
 ) -> tuple[bytes, np.ndarray, str]:
-    # 1. Posición 3D de la muñeca en el espacio del escritorio frente a la webcam.
-    #    Cámara sin espejar mirando al jugador:
-    #    - X_vr (+Derecha tuya) = -(u - 0.5)
-    #    - Y_vr (+Arriba)       = -(v - 0.5)
-    #    - Z_vr (-Adelante hacia monitor) estimada por tamaño aparente del triángulo rígido de la palma.
-    pts2d = np.array([[lm.x, lm.y] for lm in img_lms], dtype=np.float32)
-    d_wi = float(np.linalg.norm(pts2d[0] - pts2d[5]))
-    d_wp = float(np.linalg.norm(pts2d[0] - pts2d[17]))
-    d_ip = float(np.linalg.norm(pts2d[5] - pts2d[17]))
-    palm_span_norm = max((d_wi + d_wp + d_ip) / 3.0, 0.025)
+    # En 16:9 (1280x720 de la C922, 78° diagonal => ~70.4° HFOV x ~43.3° VFOV),
+    # escalamos Y por (1 / aspect_ratio) antes de medir distancias en pantalla para que el tamaño
+    # aparente de la palma sea isotrópico sin importar si la mano está horizontal o vertical.
+    inv_aspect = 1.0 / max(aspect_ratio, 1.0)
+    pts_iso = np.array([[lm.x, lm.y * inv_aspect] for lm in img_lms], dtype=np.float32)
+    d_wi = float(np.linalg.norm(pts_iso[0] - pts_iso[5]))
+    d_wp = float(np.linalg.norm(pts_iso[0] - pts_iso[17]))
+    d_ip = float(np.linalg.norm(pts_iso[5] - pts_iso[17]))
+    palm_span_norm = max((d_wi + d_wp + d_ip) / 3.0, 0.020)
 
-    # A ~55 cm de una webcam estándar (~65° HFOV), palm_span_norm ronda ~0.125
-    est_cam_dist = float(np.clip((0.068 * fov_scale) / palm_span_norm, 0.20, 0.95))
+    # Calibrado para el HFOV ~70.4° de la Logitech C922 Pro Stream Webcam
+    est_cam_dist = float(np.clip((0.060 * fov_scale) / palm_span_norm, 0.18, 0.95))
 
-    u_w, v_w = float(pts2d[0, 0]), float(pts2d[0, 1])
-    x_vr = -(u_w - 0.5) * est_cam_dist * 1.25 - float(center_offset[0])
-    y_vr = -(v_w - 0.55) * est_cam_dist * 1.05 - float(center_offset[1])
-    # Cuando estiras la mano hacia la webcam (est_cam_dist baja de 0.60 a 0.25), Z_vr avanza de -0.25 a -0.60 m
+    u_w, v_w = float(img_lms[0].x), float(img_lms[0].y)
+    # tan(70.4°/2)*2 ≈ 1.40 horizontal, tan(43.3°/2)*2 ≈ 0.80 vertical
+    x_vr = -(u_w - 0.5) * est_cam_dist * 1.38 - float(center_offset[0])
+    y_vr = -(v_w - 0.55) * est_cam_dist * 0.82 - float(center_offset[1])
     z_vr = -(0.85 - est_cam_dist) - float(center_offset[2])
     z_vr = float(np.clip(z_vr, -0.78, -0.10))
 
     wrist_vr = np.array([x_vr, y_vr, z_vr], dtype=np.float32)
 
-    # 2. Landmarks métricos 3D de MediaPipe convertidos a ejes OpenVR (X_vr=-X_cam, Y_vr=-Y_cam, Z_vr=+Z_cam)
-    #    Determinante = +1 (rotación pura de 180° en Z, conserva quiralidad 3D exacta).
     w3 = np.array([[-lm.x, -lm.y, lm.z] for lm in world_lms], dtype=np.float32)
 
-    # 3. Orientación 3D de la muñeca alineada al marco neutro OpenVR (handshake pose):
-    #    -Z_ctrl = dirección muñeca -> nudillo medio
-    #    +Y_ctrl = dirección nudillo meñique -> nudillo índice (pulgar arriba)
-    #    +X_ctrl = Y_ctrl x Z_ctrl
     fwd = normalize(w3[9] - w3[0], np.array([0.0, 0.0, -1.0], dtype=np.float32))
     z_ctrl = -fwd
     up_raw = w3[5] - w3[17]
@@ -213,11 +375,8 @@ def compute_hand_data(
     rot_mat = np.column_stack((x_ctrl, y_ctrl, z_ctrl))
     quat = rotmat_to_quat_wxyz(rot_mat)
 
-    # Compensamos el offset interno (+15 cm en Z_ctrl) del hueso wrist_r/wrist_l de OpenVR
-    # para que el giro de muñeca pivote sobre tu muñeca real.
     ctrl_pos = wrist_vr - z_ctrl * 0.15
 
-    # 4. Las 15 flexiones individuales de falanges (5 dedos x 3 articulaciones)
     curls15: list[float] = []
     for f_idx, chain in enumerate(FINGER_CHAINS):
         for j in range(3):
@@ -232,7 +391,6 @@ def compute_hand_data(
                 cos_ang = float(np.clip(np.dot(v1 / l1, v2 / l2), -1.0, 1.0))
                 ang = math.acos(cos_ang)
                 if f_idx == 0:
-                    # El pulgar tiene menor rango angular por falange que los otros 4 dedos
                     min_a = 0.08 if j > 0 else 0.15
                     span_a = 0.85 if j > 0 else 0.65
                 else:
@@ -243,14 +401,13 @@ def compute_hand_data(
                 curl = 0.0
             curls15.append(curl)
 
-    # 5. Las 5 aperturas laterales (splay) proyectadas en el plano de la palma (fwd, y_ctrl)
     splays5: list[float] = []
     for f_idx, chain in enumerate(FINGER_CHAINS):
         mcp_idx = chain[1]
         pip_idx = chain[2] if f_idx > 0 else chain[3]
         f_dir = w3[pip_idx] - w3[mcp_idx]
         comp_fwd = float(np.dot(f_dir, fwd))
-        comp_lat = float(np.dot(f_dir, -y_ctrl))  # + hacia meñique, - hacia pulgar
+        comp_lat = float(np.dot(f_dir, -y_ctrl))
         if abs(comp_fwd) > 1e-4 or abs(comp_lat) > 1e-4:
             lat_angle = math.atan2(comp_lat, max(comp_fwd, 1e-3))
             delta = lat_angle - NEUTRAL_SPLAY_ANGLES[f_idx]
@@ -259,7 +416,6 @@ def compute_hand_data(
             splay = 0.0
         splays5.append(splay)
 
-    # 6. Gestos ergonómicos con histéresis (Trigger, Grip, Botones A/B/X/Y y Joystick virtual)
     thumb_tip = w3[4]
     index_tip = w3[8]
     middle_tip = w3[12]
@@ -271,10 +427,8 @@ def compute_hand_data(
     dist_ring = float(np.linalg.norm(thumb_tip - ring_tip))
     dist_pinky = float(np.linalg.norm(thumb_tip - pinky_tip))
 
-    # Gatillo analógico (Pellizco Índice + Pulgar)
     trigger = float(np.clip((0.058 - dist_index) / 0.034, 0.0, 1.0))
 
-    # Agarre analógico (Cerrar Medio + Anular + Meñique)
     grip_raw = (
         curls15[6] + curls15[7] +
         curls15[9] + curls15[10] +
@@ -282,7 +436,6 @@ def compute_hand_data(
     ) / 6.0
     grip = float(np.clip((grip_raw - 0.18) / 0.68, 0.0, 1.0))
 
-    # Botón A/X (Pellizco Anular + Pulgar con histéresis, solo cuando no es puño cerrado)
     is_fist = grip > 0.78 and curls15[3] > 0.65
     if not is_fist:
         if gesture_state.primary_held:
@@ -298,7 +451,6 @@ def compute_hand_data(
         gesture_state.primary_held = False
         gesture_state.secondary_held = False
 
-    # Joystick virtual en el aire (Pellizco Medio + Pulgar: mueve la mano para caminar / girar)
     if not is_fist:
         if gesture_state.stick_latch:
             gesture_state.stick_latch = dist_middle < 0.038
@@ -314,7 +466,6 @@ def compute_hand_data(
         else:
             delta = wrist_vr - gesture_state.stick_anchor
             stick_x = float(np.clip(delta[0] / 0.075, -1.0, 1.0))
-            # Mover la mano hacia el monitor (-Z) = caminar hacia adelante (+Y del stick)
             stick_y = float(np.clip(-delta[2] / 0.075, -1.0, 1.0))
             if abs(stick_x) < 0.12:
                 stick_x = 0.0
@@ -362,15 +513,22 @@ def draw_preview(
     result,
     swap_hands: bool,
     fps: float,
+    cam_label: str,
     hand_labels_text: dict[int, str],
 ) -> np.ndarray:
-    vis = cv2.flip(raw_frame, 1)
+    h_raw, w_raw = raw_frame.shape[:2]
+    if w_raw > 960:
+        scale = 960.0 / w_raw
+        preview_base = cv2.resize(raw_frame, (960, int(h_raw * scale)), interpolation=cv2.INTER_AREA)
+    else:
+        preview_base = raw_frame
+
+    vis = cv2.flip(preview_base, 1)
     h, w = vis.shape[:2]
 
     if result and result.hand_landmarks:
         for i, lms in enumerate(result.hand_landmarks):
             cat = result.handedness[i][0].category_name
-            # En imagen cruda sin espejar, MediaPipe invierte la etiqueta "Left"/"Right"
             is_right = (cat == "Left")
             if swap_hands:
                 is_right = not is_right
@@ -390,7 +548,7 @@ def draw_preview(
             cv2.putText(
                 vis,
                 label,
-                (max(10, wx - 40), max(28, wy + 24)),
+                (max(10, wx - 40), max(68, wy + 24)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.58,
                 color,
@@ -401,17 +559,17 @@ def draw_preview(
     cv2.rectangle(vis, (0, 0), (w, 56), (20, 20, 20), -1)
     cv2.putText(
         vis,
-        f"SteamVR Hand Skeleton Tracker | {fps:4.1f} FPS | UDP 127.0.0.1:9944",
+        f"{cam_label} | {fps:4.1f} FPS | UDP 127.0.0.1:9944",
         (12, 22),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
-        (235, 235, 235),
+        (120, 245, 150),
         1,
         cv2.LINE_AA,
     )
     cv2.putText(
         vis,
-        "[R] Recentrar  [H] Invertir Izq/Der  [Q] Salir | Pellizco Indice=Click | Medio=Joystick",
+        "[C] Cambiar Camara  [R] Recentrar  [H] Invertir Izq/Der  [Q] Salir | Indice=Click | Medio=Stick",
         (12, 45),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.44,
@@ -424,16 +582,30 @@ def draw_preview(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="SteamVR PC Webcam 31-Bone Hand Skeleton Tracker")
-    parser.add_argument("--camera", type=int, default=0, help="Indice de webcam (0 por defecto)")
+    parser.add_argument("--camera", type=int, default=-1, help="Indice de webcam (-1 = auto-detectar C922)")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="IP del driver SteamVR")
     parser.add_argument("--port", type=int, default=9944, help="Puerto UDP del driver (9944)")
-    parser.add_argument("--width", type=int, default=640, help="Ancho de captura")
-    parser.add_argument("--height", type=int, default=480, help="Alto de captura")
+    parser.add_argument("--width", type=int, default=1280, help="Ancho de captura (1280 para 16:9 60FPS en C922)")
+    parser.add_argument("--height", type=int, default=720, help="Alto de captura (720 para 16:9 60FPS en C922)")
     parser.add_argument("--fov-scale", type=float, default=1.0, help="Ajuste de escala de profundidad")
     parser.add_argument("--swap-hands", action="store_true", help="Invertir mano izquierda y derecha")
     parser.add_argument("--headless", action="store_true", help="Ejecutar sin ventana de vista previa")
     parser.add_argument("--frames", type=int, default=0, help="Salir tras N fotogramas (0 = infinito)")
     args = parser.parse_args()
+
+    cam_names = list_dshow_cameras()
+    if cam_names:
+        print("[HandTracker] Camaras detectadas en Windows:")
+        for idx, nm in enumerate(cam_names):
+            print(f"   [{idx}] {nm}")
+
+    physical_indices = [
+        i for i, nm in enumerate(cam_names)
+        if "virtual" not in nm.lower() and "obs" not in nm.lower()
+    ] or [0, 1]
+
+    cam_idx = args.camera if args.camera >= 0 else auto_select_camera(cam_names)
+    cam_name = cam_names[cam_idx] if 0 <= cam_idx < len(cam_names) else f"Camera {cam_idx}"
 
     model_path = ensure_model(DEFAULT_MODEL_PATH)
 
@@ -446,18 +618,14 @@ def main() -> int:
         min_tracking_confidence=0.45,
     )
 
-    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
-    cap = cv2.VideoCapture(args.camera, backend)
+    cap = open_camera_high_fps(cam_idx, args.width, args.height)
     if not cap.isOpened():
-        cap = cv2.VideoCapture(args.camera)
-    if not cap.isOpened():
-        print(f"[ERROR] No se pudo abrir la camara {args.camera}. Verifica que este conectada y libre.")
+        print(f"[ERROR] No se pudo abrir la camara [{cam_idx}] '{cam_name}'.")
         return 1
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    cap.set(cv2.CAP_PROP_FPS, 60)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or args.width)
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or args.height)
+    aspect_ratio = float(actual_w) / float(max(actual_h, 1))
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     target = (args.host, args.port)
@@ -467,8 +635,8 @@ def main() -> int:
     last_wrists: list[Optional[np.ndarray]] = [None, None]
     swap_hands = args.swap_hands
 
-    print(f"[OK] Enviando Hand Skeleton 31 huesos a {args.host}:{args.port} (Camara {args.camera})")
-    print("     Controles: [R] Recentrar manos | [H] Invertir Izq/Der | [Q] Salir")
+    print(f"[OK] Usando [{cam_idx}] {cam_name} ({actual_w}x{actual_h} MJPG 60FPS) -> UDP {args.host}:{args.port}")
+    print("     Controles: [C] Cambiar Camara | [R] Recentrar manos | [H] Invertir Izq/Der | [Q] Salir")
 
     t_start = time.perf_counter()
     prev_t = t_start
@@ -480,7 +648,7 @@ def main() -> int:
         while True:
             ok, raw_frame = cap.read()
             if not ok or raw_frame is None:
-                time.sleep(0.005)
+                time.sleep(0.003)
                 continue
 
             now = time.perf_counter()
@@ -493,7 +661,15 @@ def main() -> int:
                 ts_ms = last_ts_ms + 1
             last_ts_ms = ts_ms
 
-            rgb = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2RGB)
+            # Inferencia rápida en 640x360 conservando 16:9 panorámico para mantener ~60 FPS en CPU
+            fh, fw = raw_frame.shape[:2]
+            if fw > 640:
+                infer_h = max(240, int(round(640.0 * fh / fw)))
+                infer_bgr = cv2.resize(raw_frame, (640, infer_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                infer_bgr = raw_frame
+
+            rgb = cv2.cvtColor(infer_bgr, cv2.COLOR_BGR2RGB)
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect_for_video(mp_img, ts_ms)
 
@@ -520,6 +696,7 @@ def main() -> int:
                         gestures[h_idx],
                         center_offset,
                         args.fov_scale,
+                        aspect_ratio,
                     )
                     tracked[h_idx] = True
                     hand_bytes[h_idx] = packed
@@ -547,7 +724,8 @@ def main() -> int:
                 pass
 
             if not args.headless:
-                vis = draw_preview(raw_frame, result, swap_hands, fps, hand_labels_text)
+                cam_label = f"[{cam_idx}] {cam_name} ({actual_w}x{actual_h})"
+                vis = draw_preview(raw_frame, result, swap_hands, fps, cam_label, hand_labels_text)
                 cv2.imshow("VR-Proyect - Webcam Hand Skeleton Tracker", vis)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q"), ord("Q")):
@@ -555,6 +733,20 @@ def main() -> int:
                 elif key in (ord("h"), ord("H")):
                     swap_hands = not swap_hands
                     print(f"[HandTracker] Invertir manos Izq/Der: {swap_hands}")
+                elif key in (ord("c"), ord("C")):
+                    cap.release()
+                    if cam_idx in physical_indices:
+                        pos_in = physical_indices.index(cam_idx)
+                        cam_idx = physical_indices[(pos_in + 1) % len(physical_indices)]
+                    else:
+                        cam_idx = physical_indices[0]
+                    cam_name = cam_names[cam_idx] if 0 <= cam_idx < len(cam_names) else f"Camera {cam_idx}"
+                    cap = open_camera_high_fps(cam_idx, args.width, args.height)
+                    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or args.width)
+                    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or args.height)
+                    aspect_ratio = float(actual_w) / float(max(actual_h, 1))
+                    fps = 0.0
+                    print(f"[HandTracker] Cambiado a [{cam_idx}] {cam_name} ({actual_w}x{actual_h})")
                 elif key in (ord("r"), ord("R")):
                     active_pts = [
                         last_wrists[idx] + center_offset
@@ -563,7 +755,6 @@ def main() -> int:
                     ]
                     if active_pts:
                         avg = sum(active_pts) / len(active_pts)
-                        # Recentra X/Y al pecho neutro y Z a -0.38m adelante
                         center_offset[0] = float(avg[0])
                         center_offset[1] = float(avg[1])
                         center_offset[2] = float(avg[2] - (-0.38))
