@@ -1,3 +1,5 @@
+import UIKit
+import CoreImage
 import ARKit
 import Vision
 import simd
@@ -8,7 +10,7 @@ import MediaPipeTasksVision
 /// Seguimiento 6DoF de cabeza (ARKit) + Seguimiento 3D de manos en iPhone:
 /// - Profundidad métrica real mediante **LiDAR (`smoothedSceneDepth` / `sceneDepth`)** cuando el iPhone lo incluye,
 ///   o ajuste **3D-2D PnP / cuerda máxima de palma invariante al escorzo** cuando no hay LiDAR.
-/// - Articulación 3D real por falange mediante **`MediaPipeTasksVision` (`HandLandmarker` `worldLandmarks`)**
+/// - Articulación 3D real por falange mediante **`MediaPipeTasksVision` v1.5.0 (`HandLandmarker` `worldLandmarks`)**
 ///   para evitar el aplastamiento 2D cuando un dedo se dobla hacia el lente, con respaldo `Vision` + reconstrucción 3D.
 final class ARHeadTracker: NSObject, ARSessionDelegate {
     private let session = ARSession()
@@ -20,7 +22,14 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
     private var isProcessingHands = false
     private var frameCounter: UInt64 = 0
     private var hadHandsLastPass = false
+    private var lastMpTimestampMs: Int = -1
     private var stickAnchors: [SIMD3<Float>?] = [nil, nil]
+
+    // Conversor GPU rápido de YCbCr (420f de ARKit) -> 32BGRA escalado (requerido por MPImage de MediaPipe)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var reusableBgraBuffer: CVPixelBuffer?
+    private var bgraWidth: Int = 0
+    private var bgraHeight: Int = 0
 
     private let neutralSplays: [Float] = [-0.58, -0.20, 0.0, 0.17, 0.34]
     private let palmChordsMeters: [(Int, Int, Float)] = [
@@ -39,17 +48,36 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
 
     #if canImport(MediaPipeTasksVision)
     private lazy var mpLandmarker: HandLandmarker? = {
-        guard let modelPath = Bundle.main.path(forResource: "hand_landmarker", ofType: "task") else {
+        let modelPath = Bundle.main.path(forResource: "hand_landmarker", ofType: "task")
+            ?? Bundle.main.path(forResource: "hand_landmarker", ofType: "task", inDirectory: "Resources")
+        guard let resolvedPath = modelPath else {
             return nil
         }
-        let opts = HandLandmarkerOptions()
-        opts.baseOptions.modelAssetPath = modelPath
-        opts.runningMode = .video
-        opts.numHands = 2
-        opts.minHandDetectionConfidence = 0.45
-        opts.minHandPresenceConfidence = 0.45
-        opts.minTrackingConfidence = 0.45
-        return try? HandLandmarker(options: opts)
+
+        let preferredDelegate: Delegate = Delegate.isNPUAvailable ? .npu : .gpu
+        let fastBase = BaseOptions(modelAssetPath: resolvedPath, delegate: preferredDelegate)
+        let fastOpts = HandLandmarkerOptions(
+            baseOptions: fastBase,
+            runningMode: .video,
+            numHands: 2,
+            minHandDetectionConfidence: 0.45,
+            minHandPresenceConfidence: 0.45,
+            minTrackingConfidence: 0.45
+        )
+        if let accelerated = try? HandLandmarker(options: fastOpts) {
+            return accelerated
+        }
+
+        let cpuBase = BaseOptions(modelAssetPath: resolvedPath, delegate: .cpu)
+        let cpuOpts = HandLandmarkerOptions(
+            baseOptions: cpuBase,
+            runningMode: .video,
+            numHands: 2,
+            minHandDetectionConfidence: 0.45,
+            minHandPresenceConfidence: 0.45,
+            minTrackingConfidence: 0.45
+        )
+        return try? HandLandmarker(options: cpuOpts)
     }()
     #endif
 
@@ -64,7 +92,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
 
-        // Activar LiDAR hardware depth si el iPhone (ej. modelos Pro) lo soporta
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
             config.frameSemantics.insert(.smoothedSceneDepth)
             lidarEnabled = true
@@ -135,7 +162,49 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         }
     }
 
-    /// Muestreo robusto por mediana 3x3 sobre el mapa `Float32` de profundidad LiDAR en metros.
+    /// Convierte el buffer YCbCr 420f de ARKit a un `CVPixelBuffer` `32BGRA` de 640px de ancho para `MPImage`.
+    private func makeBgraBufferForMediaPipe(from srcBuffer: CVPixelBuffer) -> CVPixelBuffer? {
+        if CVPixelBufferGetPixelFormatType(srcBuffer) == kCVPixelFormatType_32BGRA {
+            return srcBuffer
+        }
+        let srcW = CVPixelBufferGetWidth(srcBuffer)
+        let srcH = CVPixelBufferGetHeight(srcBuffer)
+        guard srcW > 0 && srcH > 0 else { return nil }
+
+        let targetW = min(srcW, 640)
+        let scale = CGFloat(targetW) / CGFloat(srcW)
+        let targetH = max(240, Int(round(CGFloat(srcH) * scale)))
+
+        if reusableBgraBuffer == nil || bgraWidth != targetW || bgraHeight != targetH {
+            var newBuf: CVPixelBuffer?
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+            ]
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                targetW,
+                targetH,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &newBuf
+            )
+            guard status == kCVReturnSuccess, let created = newBuf else {
+                return nil
+            }
+            reusableBgraBuffer = created
+            bgraWidth = targetW
+            bgraHeight = targetH
+        }
+
+        guard let dstBuffer = reusableBgraBuffer else { return nil }
+        let ciImg = CIImage(cvPixelBuffer: srcBuffer).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        ciContext.render(ciImg, to: dstBuffer)
+        return dstBuffer
+    }
+
     private func sampleLiDARDepth(depthMap: CVPixelBuffer?, normU: Float, normV: Float) -> Float? {
         guard let depthMap = depthMap else { return nil }
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
@@ -165,9 +234,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         return samples[samples.count / 2]
     }
 
-    /// Resuelve traslación métrica 3D `(tx, ty, tz)` por mínimos cuadrados proyectivos (PnP traslacional)
-    /// alineando los 21 puntos 3D métricos `world3D` con las proyecciones 2D e intrínsecos `K`,
-    /// con respaldo por cuerda máxima de la palma (invariante a la inclinación).
     private func estimateWristCameraPosition(
         norm2D: [SIMD2<Float>],
         world3D: [SIMD3<Float>],
@@ -184,7 +250,7 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         let rx0 = (u0 - cx) / fx
         let ry0 = (cy - v0) / fy
 
-        // 1. Prioridad máxima: LiDAR directo en palma/muñeca (inmune al escorzo visual)
+        // 1. LiDAR directo
         let palmCenterU = (norm2D[0].x + norm2D[5].x + norm2D[9].x + norm2D[17].x) * 0.25
         let palmCenterV = (norm2D[0].y + norm2D[5].y + norm2D[9].y + norm2D[17].y) * 0.25
         if let dPalm = sampleLiDARDepth(depthMap: depthMap, normU: palmCenterU, normV: palmCenterV)
@@ -194,18 +260,16 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             return (SIMD3<Float>(rx0 * zWrist, ry0 * zWrist, -zWrist), 1.0, true)
         }
 
-        // 2. PnP métrico 3D-2D sobre los puntos rígidos/articulados de MediaPipe `worldLandmarks`
-        //    Minimiza sum_i || [u_i_norm * (Z_w + dZ_i) - (X_w + dX_i), v_i_norm * (Z_w + dZ_i) - (Y_w + dY_i)] ||^2
-        //    En forma cerrada para Z_w porque `world3D` ya incluye el escorzo 3D de la mano inclinada.
+        // 2. PnP métrico 3D-2D sobre `worldLandmarks`
         var num: Float = 0.0
         var den: Float = 0.0
         let wRef = world3D[0]
         for i in 0..<min(norm2D.count, world3D.count) {
             let ui = (norm2D[i].x * imgW - cx) / fx
-            let vi = (norm2D[i].y * imgH - cy) / fy // +abajo en convención OpenCV
-            let rel = world3D[i] - wRef // convención MediaPipe: +x der, +y abajo, +z prof
+            let vi = (norm2D[i].y * imgH - cy) / fy
+            let rel = world3D[i] - wRef
             let du = ui - rx0
-            let dv = vi + ry0 // -ry0 es +abajo
+            let dv = vi + ry0
             let rhsX = rel.x - ui * rel.z
             let rhsY = rel.y - vi * rel.z
             num += du * rhsX + dv * rhsY
@@ -219,7 +283,7 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             }
         }
 
-        // 3. Respaldo invariante al escorzo: cuerda máxima normalizada de la palma
+        // 3. Cuerda máxima normalizada de la palma (invariante al escorzo)
         var maxPxPerMeter: Float = 45.0
         for (ia, ib, realMeters) in palmChordsMeters {
             let pa = SIMD2<Float>(norm2D[ia].x * imgW, norm2D[ia].y * imgH)
@@ -257,7 +321,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             cy: cy
         )
 
-        // Convertir `worldMP3D` (+X der, +Y abajo, +Z prof) al marco local ARKit de cámara (+X der, +Y arriba, -Z prof)
         let w0 = worldMP3D[0]
         let ptsCam: [SIMD3<Float>] = worldMP3D.map { p in
             let rel = p - w0
@@ -279,7 +342,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         let ctrlDepth = max(-ctrlOrigin.z, 0.12)
         let rayUV = SIMD2<Float>(ctrlOrigin.x / ctrlDepth, ctrlOrigin.y / ctrlDepth)
 
-        // Peso anti-oclusión |n_palma · v_cam|
         let pCross = simd_cross(ptsCam[5] - ptsCam[0], ptsCam[17] - ptsCam[0])
         let palmNormal = simd_length(pCross) > 1e-5 ? simd_normalize(pCross) : SIMD3<Float>(0, 0, 1)
         let viewDir = simd_length(wristCam) > 1e-4 ? simd_normalize(wristCam) : SIMD3<Float>(0, 0, -1)
@@ -398,64 +460,71 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
 
         #if canImport(MediaPipeTasksVision)
         if let landmarker = mpLandmarker,
-           let mpImg = try? MPImage(pixelBuffer: pixelBuffer, orientation: .up),
-           let res = try? landmarker.detect(videoFrame: mpImg, timestampInMilliseconds: Int(timestampUs / 1000)) {
-            for i in 0..<min(res.landmarks.count, res.worldLandmarks.count) {
-                let lms2D = res.landmarks[i]
-                let lms3D = res.worldLandmarks[i]
-                guard lms2D.count >= 21 && lms3D.count >= 21 else { continue }
-
-                let catName = res.handedness[i].first?.categoryName ?? ""
-                let score = res.handedness[i].first?.score ?? 0.8
-                // En cámara trasera (no espejada), MediaPipe invierte la etiqueta "Left"/"Right"
-                let isRight = (catName == "Left")
-                if isRight && rightTracked { continue }
-                if !isRight && leftTracked { continue }
-
-                let norm2D = lms2D.map { SIMD2<Float>($0.x, $0.y) }
-                let world3D = lms3D.map { SIMD3<Float>($0.x, $0.y, $0.z) }
-
-                let built = buildPacketHandFrom3D(
-                    norm2D: norm2D,
-                    worldMP3D: world3D,
-                    isRight: isRight,
-                    handIdx: isRight ? 1 : 0,
-                    confidenceScore: score,
-                    depthBuffer: depthBuffer,
-                    imgW: imgW,
-                    imgH: imgH,
-                    fx: fx,
-                    fy: fy,
-                    cx: cx,
-                    cy: cy
-                )
-                anyLiDAR = anyLiDAR || built.usedLiDAR
-                if isRight {
-                    rightTracked = true
-                    rightFloats = built.floats
-                    rightButtons = built.buttons
-                    rightConf = built.confidence
-                } else {
-                    leftTracked = true
-                    leftFloats = built.floats
-                    leftButtons = built.buttons
-                    leftConf = built.confidence
-                }
+           let bgraBuf = makeBgraBufferForMediaPipe(from: pixelBuffer),
+           let mpImg = try? MPImage(pixelBuffer: bgraBuf, orientation: .up) {
+            var tsMs = Int(timestampUs / 1000)
+            if tsMs <= lastMpTimestampMs {
+                tsMs = lastMpTimestampMs + 1
             }
+            lastMpTimestampMs = tsMs
 
-            emitOrClearHands(
-                timestampUs: timestampUs,
-                hasLiDAR: anyLiDAR || lidarEnabled,
-                leftTracked: leftTracked,
-                leftFloats: &leftFloats,
-                leftButtons: leftButtons,
-                leftConf: leftConf,
-                rightTracked: rightTracked,
-                rightFloats: &rightFloats,
-                rightButtons: rightButtons,
-                rightConf: rightConf
-            )
-            return
+            if let res = try? landmarker.detect(videoFrame: mpImg, timestampInMilliseconds: tsMs) {
+                for i in 0..<min(res.landmarks.count, res.worldLandmarks.count) {
+                    let lms2D = res.landmarks[i]
+                    let lms3D = res.worldLandmarks[i]
+                    guard lms2D.count >= 21 && lms3D.count >= 21 else { continue }
+
+                    let catName = res.handedness[i].first?.categoryName ?? ""
+                    let score = res.handedness[i].first?.score ?? 0.8
+                    let isRight = (catName == "Left")
+                    if isRight && rightTracked { continue }
+                    if !isRight && leftTracked { continue }
+
+                    let norm2D = lms2D.map { SIMD2<Float>($0.x, $0.y) }
+                    let world3D = lms3D.map { SIMD3<Float>($0.x, $0.y, $0.z) }
+
+                    let built = buildPacketHandFrom3D(
+                        norm2D: norm2D,
+                        worldMP3D: world3D,
+                        isRight: isRight,
+                        handIdx: isRight ? 1 : 0,
+                        confidenceScore: score,
+                        depthBuffer: depthBuffer,
+                        imgW: imgW,
+                        imgH: imgH,
+                        fx: fx,
+                        fy: fy,
+                        cx: cx,
+                        cy: cy
+                    )
+                    anyLiDAR = anyLiDAR || built.usedLiDAR
+                    if isRight {
+                        rightTracked = true
+                        rightFloats = built.floats
+                        rightButtons = built.buttons
+                        rightConf = built.confidence
+                    } else {
+                        leftTracked = true
+                        leftFloats = built.floats
+                        leftButtons = built.buttons
+                        leftConf = built.confidence
+                    }
+                }
+
+                emitOrClearHands(
+                    timestampUs: timestampUs,
+                    hasLiDAR: anyLiDAR || lidarEnabled,
+                    leftTracked: leftTracked,
+                    leftFloats: &leftFloats,
+                    leftButtons: leftButtons,
+                    leftConf: leftConf,
+                    rightTracked: rightTracked,
+                    rightFloats: &rightFloats,
+                    rightButtons: rightButtons,
+                    rightConf: rightConf
+                )
+                return
+            }
         }
         #endif
 
@@ -472,7 +541,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             .ringMCP, .ringPIP, .ringDIP, .ringTip,
             .littleMCP, .littlePIP, .littleDIP, .littleTip
         ]
-        // Longitudes anatómicas en metros para recuperar |dZ| = sqrt(max(0, L^2 - dX^2 - dY^2)) cuando el dedo apunta a cámara
         let segLengths: [[Float]] = [
             [0.036, 0.038, 0.031, 0.026],
             [0.088, 0.042, 0.026, 0.020],
@@ -508,7 +576,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             }
             guard validCount >= 14 else { continue }
 
-            // Escala base por cuerda máxima de la palma (invariante a inclinación)
             var maxPxPerM: Float = 45.0
             for (ia, ib, realM) in palmChordsMeters {
                 let dPx = simd_distance(
@@ -518,7 +585,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
                 maxPxPerM = max(maxPxPerM, dPx / realM)
             }
 
-            // Reconstrucción 3D con escorzo fuera del plano para que dedos doblados hacia la cámara no parezcan rectos
             var synth3D = [SIMD3<Float>](repeating: .zero, count: 21)
             for (fIdx, chain) in fingerChains.enumerated() {
                 for s in 0..<4 {
@@ -528,7 +594,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
                     let dy = (norm2D[iB].y - norm2D[iA].y) * imgH / maxPxPerM
                     let len3D = segLengths[fIdx][s]
                     let dzMag = sqrt(max(0.0, len3D * len3D - dx * dx - dy * dy))
-                    // En cámara trasera los dedos doblados se curvan alejándose del dorso (+z en marco MP)
                     let dzSign: Float = (s == 0) ? 0.25 : 1.0
                     synth3D[iB] = synth3D[iA] + SIMD3<Float>(dx, dy, dzMag * dzSign)
                 }

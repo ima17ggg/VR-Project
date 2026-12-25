@@ -6,7 +6,7 @@ options:
 packages:
   mediapipe:
     url: https://github.com/google-ai-edge/mediapipe
-    from: 0.10.14
+    from: 1.5.0
 targets:
   SteamVRJoyCon:
     type: application
@@ -16,6 +16,11 @@ targets:
         excludes:
           - "Info.plist"
           - "Bridging-Header.h"
+          - "Resources/**"
+      - path: SteamVRJoyCon/Resources
+        type: folder
+        buildPhase: resources
+        optional: true
     info:
       path: SteamVRJoyCon/Info.plist
       properties:
@@ -30,6 +35,8 @@ targets:
     dependencies:
       - package: mediapipe
         product: MediaPipeTasksVision
+      - sdk: UIKit.framework
+      - sdk: CoreImage.framework
       - sdk: ARKit.framework
       - sdk: Vision.framework
       - sdk: Metal.framework
