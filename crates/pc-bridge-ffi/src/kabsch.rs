@@ -57,23 +57,44 @@ pub struct KabschCalibrator {
     pairs: VecDeque<PairedObservation>,
     transform: RigidTransform3D,
     calibrated: bool,
+    /// Dirección frontal inicial/recentrada del jugador (`(pos, [fwd_x, fwd_z])`) para orientar
+    /// la webcam virtual del monitor antes de que Kabsch reúna suficientes pares estéreo.
+    anchor_pose: Option<([f64; 3], [f64; 2])>,
 }
 
 impl KabschCalibrator {
     const MAX_PAIRS: usize = 56;
-    const MIN_PAIRS_FOR_SOLVE: usize = 6;
+    const MIN_PAIRS_FOR_SOLVE: usize = 8;
 
     pub fn new() -> Self {
         Self {
             pairs: VecDeque::with_capacity(Self::MAX_PAIRS),
             transform: RigidTransform3D::default(),
             calibrated: false,
+            anchor_pose: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.pairs.clear();
         self.calibrated = false;
+        self.anchor_pose = None;
+    }
+
+    pub fn set_head_anchor_if_unset(&mut self, head_pos: [f64; 3], head_rot: [f64; 4]) {
+        if self.anchor_pose.is_some() {
+            return;
+        }
+        let [w, x, y, z] = head_rot;
+        let raw_fx = -2.0 * (x * z + w * y);
+        let raw_fz = -(w * w - x * x - y * y + z * z);
+        let len = (raw_fx * raw_fx + raw_fz * raw_fz).sqrt();
+        let fwd = if len > 1e-4 {
+            [raw_fx / len, raw_fz / len]
+        } else {
+            [0.0, -1.0]
+        };
+        self.anchor_pose = Some((head_pos, fwd));
     }
 
     pub fn is_calibrated(&self) -> bool {
@@ -84,11 +105,20 @@ impl KabschCalibrator {
         if self.calibrated {
             self.transform
         } else {
-            // Mientras aún no hay >= 6 pares co-visibles (ej. si el usuario solo usa la webcam de PC
-            // con la cámara del iPhone tapada por la carcasa), colocamos la cámara virtual frente al visor.
+            // Mientras aún no hay >= 8 pares co-visibles (ej. si la cámara del iPhone está tapada
+            // por la carcasa), colocamos la webcam fija a 72 cm frente a la dirección de escritorio
+            // del jugador, mirando hacia él.
+            let (anc_pos, [fwd_x, fwd_z]) =
+                self.anchor_pose.unwrap_or((head_pos, [0.0, -1.0]));
+            let phi = fwd_x.atan2(fwd_z);
+            let half = 0.5 * phi;
             RigidTransform3D {
-                rot: [0.0, 0.0, 1.0, 0.0], // 180° alrededor de +Y
-                trans: [head_pos[0], head_pos[1] - 0.08, head_pos[2] - 0.72],
+                rot: [half.cos(), 0.0, half.sin(), 0.0],
+                trans: [
+                    anc_pos[0] + 0.72 * fwd_x,
+                    head_pos[1] - 0.08,
+                    anc_pos[2] + 0.72 * fwd_z,
+                ],
                 rms_error: 0.5,
             }
         }
@@ -148,13 +178,17 @@ impl KabschCalibrator {
             initial_fit
         };
 
-        if best_fit.rms_error <= 0.14 {
+        // Guardia física de gravedad: el eje +Y de la webcam de escritorio proyectado al mundo ARKit
+        // debe apuntar razonablemente hacia arriba (up_y >= 0.65 => inclinación < ~49°).
+        // Esto impide que manos intercambiadas inviertan o roten 180° el marco del cuarto.
+        let cam_up_in_world = quat_rotate_vec(best_fit.rot, [0.0, 1.0, 0.0]);
+        if best_fit.rms_error <= 0.09 && cam_up_in_world[1] >= 0.65 {
             if !self.calibrated {
                 self.transform = best_fit;
                 self.calibrated = true;
             } else {
                 // Suavizado exponencial suave de extrínsecos para evitar micro-saltos al entrar nuevos pares
-                let alpha = 0.20;
+                let alpha = 0.15;
                 self.transform.rot = quat_nlerp_shortest(self.transform.rot, best_fit.rot, alpha);
                 for k in 0..3 {
                     self.transform.trans[k] +=
@@ -465,6 +499,8 @@ mod tests {
             [0.02, 0.22, -0.33],
             [-0.08, 0.14, -0.61],
             [0.14, -0.22, -0.36],
+            [-0.19, 0.18, -0.47],
+            [0.09, -0.05, -0.57],
         ];
 
         let mut cal = KabschCalibrator::new();

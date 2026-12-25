@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use vr_protocol::{
     HandTrackingPacket, HeadPose6DoF, SingleHandState, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC,
     HAND_FLAG_HAS_LIDAR_DEPTH, HAND_FLAG_HEAD_LOCAL_SPACE, HAND_FLAG_LEFT_TRACKED,
-    HAND_FLAG_RIGHT_TRACKED, HAND_SOURCE_IOS_CAMERA,
+    HAND_FLAG_RIGHT_TRACKED, HAND_FLAG_WRIST_PIVOT_V21, HAND_SOURCE_IOS_CAMERA,
 };
 
 pub type VideoFrameCallback = extern "C" fn(data: *const u8, len: usize, is_keyframe: bool);
@@ -333,7 +333,7 @@ pub unsafe extern "C" fn ios_client_send_hands_v2(
         return;
     };
 
-    let mut flags = HAND_FLAG_HEAD_LOCAL_SPACE;
+    let mut flags = HAND_FLAG_HEAD_LOCAL_SPACE | HAND_FLAG_WRIST_PIVOT_V21;
     if has_lidar {
         flags |= HAND_FLAG_HAS_LIDAR_DEPTH;
     }

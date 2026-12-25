@@ -24,6 +24,9 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
     private var hadHandsLastPass = false
     private var lastMpTimestampMs: Int = -1
     private var stickAnchors: [SIMD3<Float>?] = [nil, nil]
+    private var lastWristCam: [SIMD3<Float>?] = [nil, nil]
+    private var lastWristTimeUs: [UInt64] = [0, 0]
+    private let rigidPalmIndices: [Int] = [0, 1, 5, 9, 13, 17]
 
     // Conversor GPU rápido de YCbCr (420f de ARKit) -> 32BGRA escalado (requerido por MPImage de MediaPipe)
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
@@ -60,9 +63,9 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             baseOptions: fastBase,
             runningMode: .video,
             numHands: 2,
-            minHandDetectionConfidence: 0.45,
-            minHandPresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45
+            minHandDetectionConfidence: 0.65,
+            minHandPresenceConfidence: 0.60,
+            minTrackingConfidence: 0.55
         )
         if let accelerated = try? HandLandmarker(options: fastOpts) {
             return accelerated
@@ -73,9 +76,9 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             baseOptions: cpuBase,
             runningMode: .video,
             numHands: 2,
-            minHandDetectionConfidence: 0.45,
-            minHandPresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45
+            minHandDetectionConfidence: 0.65,
+            minHandPresenceConfidence: 0.60,
+            minTrackingConfidence: 0.55
         )
         return try? HandLandmarker(options: cpuOpts)
     }()
@@ -260,11 +263,12 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             return (SIMD3<Float>(rx0 * zWrist, ry0 * zWrist, -zWrist), 1.0, true)
         }
 
-        // 2. PnP métrico 3D-2D sobre `worldLandmarks`
+        // 2. PnP métrico 3D-2D sobre el núcleo rígido de la palma [0,1,5,9,13,17] (inmune a dedos sobre Joy-Con)
         var num: Float = 0.0
         var den: Float = 0.0
         let wRef = world3D[0]
-        for i in 0..<min(norm2D.count, world3D.count) {
+        for i in rigidPalmIndices where i < min(norm2D.count, world3D.count) {
+            if i == 0 { continue }
             let ui = (norm2D[i].x * imgW - cx) / fx
             let vi = (norm2D[i].y * imgH - cy) / fy
             let rel = world3D[i] - wRef
@@ -338,9 +342,9 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         let rotMat = simd_float3x3(columns: (xCtrl, yOrtho, zCtrl))
         let wristQuat = simd_normalize(simd_quatf(rotMat))
 
-        let ctrlOrigin = wristCam - zCtrl * 0.15
-        let ctrlDepth = max(-ctrlOrigin.z, 0.12)
-        let rayUV = SIMD2<Float>(ctrlOrigin.x / ctrlDepth, ctrlOrigin.y / ctrlDepth)
+        // Enviamos `wristCam` pura (el pivote de 15 cm se aplica en Rust usando el IMU a 200 Hz si hay Joy-Con)
+        let wristDepth = max(-wristCam.z, 0.12)
+        let rayUV = SIMD2<Float>(wristCam.x / wristDepth, wristCam.y / wristDepth)
 
         let pCross = simd_cross(ptsCam[5] - ptsCam[0], ptsCam[17] - ptsCam[0])
         let palmNormal = simd_length(pCross) > 1e-5 ? simd_normalize(pCross) : SIMD3<Float>(0, 0, 1)
@@ -410,9 +414,9 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         }
 
         var out = [Float](repeating: 0.0, count: 35)
-        out[0] = ctrlOrigin.x
-        out[1] = ctrlOrigin.y
-        out[2] = ctrlOrigin.z
+        out[0] = wristCam.x
+        out[1] = wristCam.y
+        out[2] = wristCam.z
         out[3] = wristQuat.real
         out[4] = wristQuat.imag.x
         out[5] = wristQuat.imag.y
@@ -469,26 +473,93 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             lastMpTimestampMs = tsMs
 
             if let res = try? landmarker.detect(videoFrame: mpImg, timestampInMilliseconds: tsMs) {
+                struct MpCandidate {
+                    let norm2D: [SIMD2<Float>]
+                    let world3D: [SIMD3<Float>]
+                    let wristApproxX: Float
+                    let mpIsRight: Bool
+                    let score: Float
+                }
+
+                var cands: [MpCandidate] = []
                 for i in 0..<min(res.landmarks.count, res.worldLandmarks.count) {
                     let lms2D = res.landmarks[i]
                     let lms3D = res.worldLandmarks[i]
                     guard lms2D.count >= 21 && lms3D.count >= 21 else { continue }
-
                     let catName = res.handedness[i].first?.categoryName ?? ""
                     let score = res.handedness[i].first?.score ?? 0.8
-                    let isRight = (catName == "Left")
-                    if isRight && rightTracked { continue }
-                    if !isRight && leftTracked { continue }
+                    guard score >= 0.50 else { continue }
 
                     let norm2D = lms2D.map { SIMD2<Float>($0.x, $0.y) }
                     let world3D = lms3D.map { SIMD3<Float>($0.x, $0.y, $0.z) }
+                    // En la cámara TRASERA del iPhone (vista en 1ª persona desde la frente),
+                    // la mano derecha física está a la derecha de la imagen y MediaPipe la etiqueta "Right".
+                    let mpIsRight = (catName == "Right")
+                    let approxX = ((norm2D[0].x * imgW - cx) / fx) * 0.42
+                    cands.append(
+                        MpCandidate(
+                            norm2D: norm2D,
+                            world3D: world3D,
+                            wristApproxX: approxX,
+                            mpIsRight: mpIsRight,
+                            score: score
+                        )
+                    )
+                }
 
+                cands.sort { $0.score > $1.score }
+                if cands.count > 2 { cands = Array(cands.prefix(2)) }
+                if cands.count == 2 && abs(cands[0].wristApproxX - cands[1].wristApproxX) < 0.06 {
+                    cands.removeLast()
+                }
+
+                let leftRecent = (timestampUs > lastWristTimeUs[0])
+                    && (timestampUs - lastWristTimeUs[0] < 280_000)
+                    && (lastWristCam[0] != nil)
+                let rightRecent = (timestampUs > lastWristTimeUs[1])
+                    && (timestampUs - lastWristTimeUs[1] < 280_000)
+                    && (lastWristCam[1] != nil)
+
+                var assigned: [(isRight: Bool, cand: MpCandidate)] = []
+                if cands.count == 2 {
+                    if leftRecent, rightRecent, let pl = lastWristCam[0], let pr = lastWristCam[1] {
+                        let costDirect = abs(cands[0].wristApproxX - pl.x) + abs(cands[1].wristApproxX - pr.x)
+                        let costSwap = abs(cands[1].wristApproxX - pl.x) + abs(cands[0].wristApproxX - pr.x)
+                        if costDirect <= costSwap {
+                            assigned = [(false, cands[0]), (true, cands[1])]
+                        } else {
+                            assigned = [(false, cands[1]), (true, cands[0])]
+                        }
+                    } else if cands[0].wristApproxX <= cands[1].wristApproxX {
+                        assigned = [(false, cands[0]), (true, cands[1])]
+                    } else {
+                        assigned = [(false, cands[1]), (true, cands[0])]
+                    }
+                } else if let only = cands.first {
+                    let dl = leftRecent ? abs(only.wristApproxX - (lastWristCam[0]?.x ?? 0)) : 999.0
+                    let dr = rightRecent ? abs(only.wristApproxX - (lastWristCam[1]?.x ?? 0)) : 999.0
+                    let isRight: Bool
+                    if dl < 0.14 && dl + 0.07 < dr {
+                        isRight = false
+                    } else if dr < 0.14 && dr + 0.07 < dl {
+                        isRight = true
+                    } else if abs(only.wristApproxX) > 0.05 {
+                        isRight = only.wristApproxX > 0.0
+                    } else {
+                        isRight = only.mpIsRight
+                    }
+                    assigned = [(isRight, only)]
+                }
+
+                for item in assigned {
+                    let isRight = item.isRight
+                    let cand = item.cand
                     let built = buildPacketHandFrom3D(
-                        norm2D: norm2D,
-                        worldMP3D: world3D,
+                        norm2D: cand.norm2D,
+                        worldMP3D: cand.world3D,
                         isRight: isRight,
                         handIdx: isRight ? 1 : 0,
-                        confidenceScore: score,
+                        confidenceScore: cand.score,
                         depthBuffer: depthBuffer,
                         imgW: imgW,
                         imgH: imgH,
@@ -497,6 +568,10 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
                         cx: cx,
                         cy: cy
                     )
+                    let wristOut = SIMD3<Float>(built.floats[0], built.floats[1], built.floats[2])
+                    let slotIdx = isRight ? 1 : 0
+                    lastWristCam[slotIdx] = wristOut
+                    lastWristTimeUs[slotIdx] = timestampUs
                     anyLiDAR = anyLiDAR || built.usedLiDAR
                     if isRight {
                         rightTracked = true

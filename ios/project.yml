@@ -16,9 +16,8 @@ targets:
         excludes:
           - "Info.plist"
           - "Bridging-Header.h"
-          - "Resources/**"
-      - path: SteamVRJoyCon/Resources
-        type: folder
+          - "Models/**"
+      - path: SteamVRJoyCon/Models
         buildPhase: resources
         optional: true
     info:

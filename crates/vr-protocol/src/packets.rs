@@ -20,6 +20,8 @@ pub const HAND_FLAG_LEFT_TRACKED: u8 = 1 << 0;
 pub const HAND_FLAG_RIGHT_TRACKED: u8 = 1 << 1;
 pub const HAND_FLAG_HEAD_LOCAL_SPACE: u8 = 1 << 2;
 pub const HAND_FLAG_HAS_LIDAR_DEPTH: u8 = 1 << 3;
+/// Indica paquete v2.1+ con pivote puro en muñeca (`wristCam`) y lateralidad trasera corregida en iOS.
+pub const HAND_FLAG_WRIST_PIVOT_V21: u8 = 1 << 4;
 
 /// Bits de botones virtuales en `SingleHandState::buttons`.
 pub const HAND_BTN_PRIMARY: u8 = 1 << 0;

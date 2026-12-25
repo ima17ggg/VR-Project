@@ -23,9 +23,9 @@ jobs:
 
       - name: Download MediaPipe 3D HandLandmarker model bundle
         run: |
-          mkdir -p ios/SteamVRJoyCon/Resources
+          mkdir -p ios/SteamVRJoyCon/Models
           curl -fsSL "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
-            -o ios/SteamVRJoyCon/Resources/hand_landmarker.task
+            -o ios/SteamVRJoyCon/Models/hand_landmarker.task
 
       - name: Generate Xcode project via XcodeGen
         run: |
@@ -46,6 +46,7 @@ jobs:
 
       - name: Package .ipa for Sideloadly / AltStore
         run: |
+          rm -rf ios/build/Build/Products/Release-iphoneos/SteamVRJoyCon.app/Resources
           mkdir -p Payload
           cp -r ios/build/Build/Products/Release-iphoneos/SteamVRJoyCon.app Payload/
           zip -r SteamVRJoyCon.ipa Payload

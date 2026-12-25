@@ -129,6 +129,14 @@ impl OneEuroVec3 {
         }
     }
 
+    /// Reinicia únicamente la derivada de velocidad al conmutar entre cámaras para evitar
+    /// picos artificiales de frecuencia de corte sin perder la posición suavizada actual.
+    pub fn reset_derivative(&mut self) {
+        for k in 0..3 {
+            self.dx_filt[k].reset();
+        }
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.x_filt[0].initialized
     }
