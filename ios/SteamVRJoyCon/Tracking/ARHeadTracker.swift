@@ -1,19 +1,59 @@
 import ARKit
 import Vision
 import simd
+#if canImport(MediaPipeTasksVision)
+import MediaPipeTasksVision
+#endif
 
+/// Seguimiento 6DoF de cabeza (ARKit) + Seguimiento 3D de manos en iPhone:
+/// - Profundidad métrica real mediante **LiDAR (`smoothedSceneDepth` / `sceneDepth`)** cuando el iPhone lo incluye,
+///   o ajuste **3D-2D PnP / cuerda máxima de palma invariante al escorzo** cuando no hay LiDAR.
+/// - Articulación 3D real por falange mediante **`MediaPipeTasksVision` (`HandLandmarker` `worldLandmarks`)**
+///   para evitar el aplastamiento 2D cuando un dedo se dobla hacia el lente, con respaldo `Vision` + reconstrucción 3D.
 final class ARHeadTracker: NSObject, ARSessionDelegate {
     private let session = ARSession()
     private var lastGoodPos = SIMD3<Float>(0.0, 1.45, 0.0)
+    private var lidarEnabled = false
 
-    private let visionQueue = DispatchQueue(label: "com.customvr.vision.hands", qos: .userInteractive)
+    private let handQueue = DispatchQueue(label: "com.customvr.hands3d", qos: .userInteractive)
     private let handLock = NSLock()
     private var isProcessingHands = false
     private var frameCounter: UInt64 = 0
     private var hadHandsLastPass = false
     private var stickAnchors: [SIMD3<Float>?] = [nil, nil]
 
-    private lazy var handPoseRequest: VNDetectHumanHandPoseRequest = {
+    private let neutralSplays: [Float] = [-0.58, -0.20, 0.0, 0.17, 0.34]
+    private let palmChordsMeters: [(Int, Int, Float)] = [
+        (0, 5, 0.088),
+        (0, 9, 0.086),
+        (0, 17, 0.080),
+        (5, 17, 0.074)
+    ]
+    private let fingerChains: [[Int]] = [
+        [0, 1, 2, 3, 4],
+        [0, 5, 6, 7, 8],
+        [0, 9, 10, 11, 12],
+        [0, 13, 14, 15, 16],
+        [0, 17, 18, 19, 20]
+    ]
+
+    #if canImport(MediaPipeTasksVision)
+    private lazy var mpLandmarker: HandLandmarker? = {
+        guard let modelPath = Bundle.main.path(forResource: "hand_landmarker", ofType: "task") else {
+            return nil
+        }
+        let opts = HandLandmarkerOptions()
+        opts.baseOptions.modelAssetPath = modelPath
+        opts.runningMode = .video
+        opts.numHands = 2
+        opts.minHandDetectionConfidence = 0.45
+        opts.minHandPresenceConfidence = 0.45
+        opts.minTrackingConfidence = 0.45
+        return try? HandLandmarker(options: opts)
+    }()
+    #endif
+
+    private lazy var visionFallbackRequest: VNDetectHumanHandPoseRequest = {
         let req = VNDetectHumanHandPoseRequest()
         req.maximumHandCount = 2
         return req
@@ -23,6 +63,18 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         guard ARWorldTrackingConfiguration.isSupported else { return }
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
+
+        // Activar LiDAR hardware depth si el iPhone (ej. modelos Pro) lo soporta
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            config.frameSemantics.insert(.smoothedSceneDepth)
+            lidarEnabled = true
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+            lidarEnabled = true
+        } else {
+            lidarEnabled = false
+        }
+
         session.delegate = self
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
@@ -49,7 +101,6 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             Double(q.imag.z)
         )
 
-        // Procesa Hand Tracking con Apple Vision a ~30 FPS sin bloquear ARKit 60 FPS
         frameCounter &+= 1
         guard frameCounter % 2 == 0 else { return }
 
@@ -62,57 +113,270 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         handLock.unlock()
 
         let pixelBuffer = frame.capturedImage
+        let depthBuffer = (frame.smoothedSceneDepth ?? frame.sceneDepth)?.depthMap
         let intrinsics = frame.camera.intrinsics
         let imgRes = frame.camera.imageResolution
+        let tsUs = UInt64(frame.timestamp * 1_000_000.0)
 
-        visionQueue.async { [weak self] in
+        handQueue.async { [weak self] in
             guard let self = self else { return }
             defer {
                 self.handLock.lock()
                 self.isProcessingHands = false
                 self.handLock.unlock()
             }
-            self.processVisionHands(pixelBuffer: pixelBuffer, intrinsics: intrinsics, imageResolution: imgRes)
+            self.processHandsFrame(
+                pixelBuffer: pixelBuffer,
+                depthBuffer: depthBuffer,
+                intrinsics: intrinsics,
+                imageResolution: imgRes,
+                timestampUs: tsUs
+            )
         }
     }
 
-    private func processVisionHands(
-        pixelBuffer: CVPixelBuffer,
-        intrinsics: simd_float3x3,
-        imageResolution: CGSize
-    ) {
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        do {
-            try handler.perform([handPoseRequest])
-        } catch {
-            return
-        }
+    /// Muestreo robusto por mediana 3x3 sobre el mapa `Float32` de profundidad LiDAR en metros.
+    private func sampleLiDARDepth(depthMap: CVPixelBuffer?, normU: Float, normV: Float) -> Float? {
+        guard let depthMap = depthMap else { return nil }
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
 
-        let observations = handPoseRequest.results ?? []
-        if observations.isEmpty {
-            if hadHandsLastPass {
-                hadHandsLastPass = false
-                stickAnchors = [nil, nil]
-                var zeroL = [Float](repeating: 0, count: 31)
-                var zeroR = [Float](repeating: 0, count: 31)
-                zeroL[3] = 1.0
-                zeroR[3] = 1.0
-                ios_client_send_hands(false, &zeroL, 0, 0, false, &zeroR, 0, 0)
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+        let w = CVPixelBufferGetWidth(depthMap)
+        let h = CVPixelBufferGetHeight(depthMap)
+        let strideFloats = CVPixelBufferGetBytesPerRow(depthMap) / MemoryLayout<Float>.size
+        let ptr = base.assumingMemoryBound(to: Float.self)
+
+        let cx = min(max(Int(round(normU * Float(w - 1))), 1), max(1, w - 2))
+        let cy = min(max(Int(round(normV * Float(h - 1))), 1), max(1, h - 2))
+
+        var samples: [Float] = []
+        samples.reserveCapacity(9)
+        for dy in -1...1 {
+            for dx in -1...1 {
+                let d = ptr[(cy + dy) * strideFloats + (cx + dx)]
+                if d.isFinite && d >= 0.12 && d <= 1.35 {
+                    samples.append(d)
+                }
             }
-            return
+        }
+        guard !samples.isEmpty else { return nil }
+        samples.sort()
+        return samples[samples.count / 2]
+    }
+
+    /// Resuelve traslación métrica 3D `(tx, ty, tz)` por mínimos cuadrados proyectivos (PnP traslacional)
+    /// alineando los 21 puntos 3D métricos `world3D` con las proyecciones 2D e intrínsecos `K`,
+    /// con respaldo por cuerda máxima de la palma (invariante a la inclinación).
+    private func estimateWristCameraPosition(
+        norm2D: [SIMD2<Float>],
+        world3D: [SIMD3<Float>],
+        depthMap: CVPixelBuffer?,
+        imgW: Float,
+        imgH: Float,
+        fx: Float,
+        fy: Float,
+        cx: Float,
+        cy: Float
+    ) -> (wristCam: SIMD3<Float>, depthQuality: Float, usedLiDAR: Bool) {
+        let u0 = norm2D[0].x * imgW
+        let v0 = norm2D[0].y * imgH
+        let rx0 = (u0 - cx) / fx
+        let ry0 = (cy - v0) / fy
+
+        // 1. Prioridad máxima: LiDAR directo en palma/muñeca (inmune al escorzo visual)
+        let palmCenterU = (norm2D[0].x + norm2D[5].x + norm2D[9].x + norm2D[17].x) * 0.25
+        let palmCenterV = (norm2D[0].y + norm2D[5].y + norm2D[9].y + norm2D[17].y) * 0.25
+        if let dPalm = sampleLiDARDepth(depthMap: depthMap, normU: palmCenterU, normV: palmCenterV)
+            ?? sampleLiDARDepth(depthMap: depthMap, normU: norm2D[0].x, normV: norm2D[0].y) {
+            let dzWrist = world3D[0].z - (world3D[0].z + world3D[5].z + world3D[9].z + world3D[17].z) * 0.25
+            let zWrist = min(max(dPalm + dzWrist, 0.14), 1.30)
+            return (SIMD3<Float>(rx0 * zWrist, ry0 * zWrist, -zWrist), 1.0, true)
         }
 
-        var leftTracked = false
-        var rightTracked = false
-        var leftFloats = [Float](repeating: 0, count: 31)
-        var rightFloats = [Float](repeating: 0, count: 31)
-        leftFloats[3] = 1.0
-        rightFloats[3] = 1.0
-        var leftButtons: UInt8 = 0
-        var rightButtons: UInt8 = 0
-        var leftConf: UInt8 = 0
-        var rightConf: UInt8 = 0
+        // 2. PnP métrico 3D-2D sobre los puntos rígidos/articulados de MediaPipe `worldLandmarks`
+        //    Minimiza sum_i || [u_i_norm * (Z_w + dZ_i) - (X_w + dX_i), v_i_norm * (Z_w + dZ_i) - (Y_w + dY_i)] ||^2
+        //    En forma cerrada para Z_w porque `world3D` ya incluye el escorzo 3D de la mano inclinada.
+        var num: Float = 0.0
+        var den: Float = 0.0
+        let wRef = world3D[0]
+        for i in 0..<min(norm2D.count, world3D.count) {
+            let ui = (norm2D[i].x * imgW - cx) / fx
+            let vi = (norm2D[i].y * imgH - cy) / fy // +abajo en convención OpenCV
+            let rel = world3D[i] - wRef // convención MediaPipe: +x der, +y abajo, +z prof
+            let du = ui - rx0
+            let dv = vi + ry0 // -ry0 es +abajo
+            let rhsX = rel.x - ui * rel.z
+            let rhsY = rel.y - vi * rel.z
+            num += du * rhsX + dv * rhsY
+            den += du * du + dv * dv
+        }
 
+        if den > 1e-4 {
+            let zPnp = num / den
+            if zPnp.isFinite && zPnp >= 0.15 && zPnp <= 1.25 {
+                return (SIMD3<Float>(rx0 * zPnp, ry0 * zPnp, -zPnp), 0.85, false)
+            }
+        }
+
+        // 3. Respaldo invariante al escorzo: cuerda máxima normalizada de la palma
+        var maxPxPerMeter: Float = 45.0
+        for (ia, ib, realMeters) in palmChordsMeters {
+            let pa = SIMD2<Float>(norm2D[ia].x * imgW, norm2D[ia].y * imgH)
+            let pb = SIMD2<Float>(norm2D[ib].x * imgW, norm2D[ib].y * imgH)
+            let distPx = simd_distance(pa, pb)
+            maxPxPerMeter = max(maxPxPerMeter, distPx / realMeters)
+        }
+        let zChord = min(max(fx / maxPxPerMeter, 0.16), 1.25)
+        return (SIMD3<Float>(rx0 * zChord, ry0 * zChord, -zChord), 0.55, false)
+    }
+
+    private func buildPacketHandFrom3D(
+        norm2D: [SIMD2<Float>],
+        worldMP3D: [SIMD3<Float>],
+        isRight: Bool,
+        handIdx: Int,
+        confidenceScore: Float,
+        depthBuffer: CVPixelBuffer?,
+        imgW: Float,
+        imgH: Float,
+        fx: Float,
+        fy: Float,
+        cx: Float,
+        cy: Float
+    ) -> (floats: [Float], buttons: UInt8, confidence: UInt8, usedLiDAR: Bool) {
+        let (wristCam, depthQuality, usedLiDAR) = estimateWristCameraPosition(
+            norm2D: norm2D,
+            world3D: worldMP3D,
+            depthMap: depthBuffer,
+            imgW: imgW,
+            imgH: imgH,
+            fx: fx,
+            fy: fy,
+            cx: cx,
+            cy: cy
+        )
+
+        // Convertir `worldMP3D` (+X der, +Y abajo, +Z prof) al marco local ARKit de cámara (+X der, +Y arriba, -Z prof)
+        let w0 = worldMP3D[0]
+        let ptsCam: [SIMD3<Float>] = worldMP3D.map { p in
+            let rel = p - w0
+            return wristCam + SIMD3<Float>(rel.x, -rel.y, -rel.z)
+        }
+
+        let fwdVec = ptsCam[9] - ptsCam[0]
+        let fwd = simd_length(fwdVec) > 1e-4 ? simd_normalize(fwdVec) : SIMD3<Float>(0, 0, -1)
+        let zCtrl = -fwd
+        let upRaw = ptsCam[5] - ptsCam[17]
+        let upProj = upRaw - simd_dot(upRaw, zCtrl) * zCtrl
+        let yCtrl = simd_length(upProj) > 1e-4 ? simd_normalize(upProj) : SIMD3<Float>(0, 1, 0)
+        let xCtrl = simd_normalize(simd_cross(yCtrl, zCtrl))
+        let yOrtho = simd_normalize(simd_cross(zCtrl, xCtrl))
+        let rotMat = simd_float3x3(columns: (xCtrl, yOrtho, zCtrl))
+        let wristQuat = simd_normalize(simd_quatf(rotMat))
+
+        let ctrlOrigin = wristCam - zCtrl * 0.15
+        let ctrlDepth = max(-ctrlOrigin.z, 0.12)
+        let rayUV = SIMD2<Float>(ctrlOrigin.x / ctrlDepth, ctrlOrigin.y / ctrlDepth)
+
+        // Peso anti-oclusión |n_palma · v_cam|
+        let pCross = simd_cross(ptsCam[5] - ptsCam[0], ptsCam[17] - ptsCam[0])
+        let palmNormal = simd_length(pCross) > 1e-5 ? simd_normalize(pCross) : SIMD3<Float>(0, 0, 1)
+        let viewDir = simd_length(wristCam) > 1e-4 ? simd_normalize(wristCam) : SIMD3<Float>(0, 0, -1)
+        let palmViewCos = min(max(abs(simd_dot(palmNormal, viewDir)), 0.05), 1.0)
+
+        var curls = [Float](repeating: 0.0, count: 15)
+        for (fIdx, chain) in fingerChains.enumerated() {
+            for j in 0..<3 {
+                let v1 = ptsCam[chain[j + 1]] - ptsCam[chain[j]]
+                let v2 = ptsCam[chain[j + 2]] - ptsCam[chain[j + 1]]
+                let l1 = simd_length(v1)
+                let l2 = simd_length(v2)
+                if l1 > 1e-5 && l2 > 1e-5 {
+                    let cosA = min(max(simd_dot(v1 / l1, v2 / l2), -1.0), 1.0)
+                    let ang = acos(cosA)
+                    let minA: Float = (fIdx == 0) ? (j > 0 ? 0.08 : 0.15) : 0.10
+                    let spanA: Float = (fIdx == 0) ? (j > 0 ? 0.85 : 0.65) : 1.42
+                    curls[fIdx * 3 + j] = min(max((ang - minA) / spanA, 0.0), 1.0)
+                }
+            }
+        }
+
+        var splays = [Float](repeating: 0.0, count: 5)
+        for (fIdx, chain) in fingerChains.enumerated() {
+            let mcp = chain[1]
+            let pip = (fIdx > 0) ? chain[2] : chain[3]
+            let fDir = ptsCam[pip] - ptsCam[mcp]
+            let compFwd = simd_dot(fDir, fwd)
+            let compLat = simd_dot(fDir, -yOrtho)
+            if abs(compFwd) > 1e-4 || abs(compLat) > 1e-4 {
+                let latAngle = atan2(compLat, max(compFwd, 1e-3))
+                let delta = latAngle - neutralSplays[fIdx]
+                splays[fIdx] = min(max(-delta / 0.35, -1.0), 1.0)
+            }
+        }
+
+        let thumbTip = ptsCam[4]
+        let indexTip = ptsCam[8]
+        let middleTip = ptsCam[12]
+        let ringTip = ptsCam[16]
+        let pinkyTip = ptsCam[20]
+
+        let distIndex = simd_distance(thumbTip, indexTip)
+        let trigger = min(max((0.058 - distIndex) / 0.034, 0.0), 1.0)
+        let gripRaw = (curls[6] + curls[7] + curls[9] + curls[10] + curls[12] + curls[13]) / 6.0
+        let grip = min(max((gripRaw - 0.18) / 0.68, 0.0), 1.0)
+
+        var buttons: UInt8 = 0
+        if grip < 0.78 {
+            if simd_distance(thumbTip, ringTip) < 0.025 { buttons |= 1 << 0 }
+            if simd_distance(thumbTip, pinkyTip) < 0.025 { buttons |= 1 << 1 }
+        }
+
+        var stickX: Float = 0.0
+        var stickY: Float = 0.0
+        if grip < 0.78 && simd_distance(thumbTip, middleTip) < 0.027 {
+            if let anchor = stickAnchors[handIdx] {
+                let delta = wristCam - anchor
+                stickX = min(max(delta.x / 0.075, -1.0), 1.0)
+                stickY = min(max(-delta.z / 0.075, -1.0), 1.0)
+            } else {
+                stickAnchors[handIdx] = wristCam
+            }
+        } else {
+            stickAnchors[handIdx] = nil
+        }
+
+        var out = [Float](repeating: 0.0, count: 35)
+        out[0] = ctrlOrigin.x
+        out[1] = ctrlOrigin.y
+        out[2] = ctrlOrigin.z
+        out[3] = wristQuat.real
+        out[4] = wristQuat.imag.x
+        out[5] = wristQuat.imag.y
+        out[6] = wristQuat.imag.z
+        out[7] = rayUV.x
+        out[8] = rayUV.y
+        out[9] = palmViewCos
+        out[10] = depthQuality
+        for k in 0..<15 { out[11 + k] = curls[k] }
+        for k in 0..<5 { out[26 + k] = splays[k] }
+        out[31] = stickX
+        out[32] = stickY
+        out[33] = trigger
+        out[34] = grip
+
+        let confByte = UInt8(min(max(Int(confidenceScore * 255.0), 1), 255))
+        return (out, buttons, confByte, usedLiDAR)
+    }
+
+    private func processHandsFrame(
+        pixelBuffer: CVPixelBuffer,
+        depthBuffer: CVPixelBuffer?,
+        intrinsics: simd_float3x3,
+        imageResolution: CGSize,
+        timestampUs: UInt64
+    ) {
         let imgW = Float(max(imageResolution.width, 1.0))
         let imgH = Float(max(imageResolution.height, 1.0))
         let fx = max(intrinsics.columns.0.x, 400.0)
@@ -120,56 +384,215 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
         let cx = intrinsics.columns.2.x > 0 ? intrinsics.columns.2.x : imgW * 0.5
         let cy = intrinsics.columns.2.y > 0 ? intrinsics.columns.2.y : imgH * 0.5
 
+        var leftTracked = false
+        var rightTracked = false
+        var leftFloats = [Float](repeating: 0, count: 35)
+        var rightFloats = [Float](repeating: 0, count: 35)
+        leftFloats[3] = 1.0
+        rightFloats[3] = 1.0
+        var leftButtons: UInt8 = 0
+        var rightButtons: UInt8 = 0
+        var leftConf: UInt8 = 0
+        var rightConf: UInt8 = 0
+        var anyLiDAR = false
+
+        #if canImport(MediaPipeTasksVision)
+        if let landmarker = mpLandmarker,
+           let mpImg = try? MPImage(pixelBuffer: pixelBuffer, orientation: .up),
+           let res = try? landmarker.detect(videoFrame: mpImg, timestampInMilliseconds: Int(timestampUs / 1000)) {
+            for i in 0..<min(res.landmarks.count, res.worldLandmarks.count) {
+                let lms2D = res.landmarks[i]
+                let lms3D = res.worldLandmarks[i]
+                guard lms2D.count >= 21 && lms3D.count >= 21 else { continue }
+
+                let catName = res.handedness[i].first?.categoryName ?? ""
+                let score = res.handedness[i].first?.score ?? 0.8
+                // En cámara trasera (no espejada), MediaPipe invierte la etiqueta "Left"/"Right"
+                let isRight = (catName == "Left")
+                if isRight && rightTracked { continue }
+                if !isRight && leftTracked { continue }
+
+                let norm2D = lms2D.map { SIMD2<Float>($0.x, $0.y) }
+                let world3D = lms3D.map { SIMD3<Float>($0.x, $0.y, $0.z) }
+
+                let built = buildPacketHandFrom3D(
+                    norm2D: norm2D,
+                    worldMP3D: world3D,
+                    isRight: isRight,
+                    handIdx: isRight ? 1 : 0,
+                    confidenceScore: score,
+                    depthBuffer: depthBuffer,
+                    imgW: imgW,
+                    imgH: imgH,
+                    fx: fx,
+                    fy: fy,
+                    cx: cx,
+                    cy: cy
+                )
+                anyLiDAR = anyLiDAR || built.usedLiDAR
+                if isRight {
+                    rightTracked = true
+                    rightFloats = built.floats
+                    rightButtons = built.buttons
+                    rightConf = built.confidence
+                } else {
+                    leftTracked = true
+                    leftFloats = built.floats
+                    leftButtons = built.buttons
+                    leftConf = built.confidence
+                }
+            }
+
+            emitOrClearHands(
+                timestampUs: timestampUs,
+                hasLiDAR: anyLiDAR || lidarEnabled,
+                leftTracked: leftTracked,
+                leftFloats: &leftFloats,
+                leftButtons: leftButtons,
+                leftConf: leftConf,
+                rightTracked: rightTracked,
+                rightFloats: &rightFloats,
+                rightButtons: rightButtons,
+                rightConf: rightConf
+            )
+            return
+        }
+        #endif
+
+        // Respaldo con Vision + reconstrucción 3D de escorzo anatómico por segmento óseo
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+        guard (try? handler.perform([visionFallbackRequest])) != nil else { return }
+        let observations = visionFallbackRequest.results ?? []
+
+        let orderedNames: [VNHumanHandPoseObservation.JointName] = [
+            .wrist,
+            .thumbCMC, .thumbMP, .thumbIP, .thumbTip,
+            .indexMCP, .indexPIP, .indexDIP, .indexTip,
+            .middleMCP, .middlePIP, .middleDIP, .middleTip,
+            .ringMCP, .ringPIP, .ringDIP, .ringTip,
+            .littleMCP, .littlePIP, .littleDIP, .littleTip
+        ]
+        // Longitudes anatómicas en metros para recuperar |dZ| = sqrt(max(0, L^2 - dX^2 - dY^2)) cuando el dedo apunta a cámara
+        let segLengths: [[Float]] = [
+            [0.036, 0.038, 0.031, 0.026],
+            [0.088, 0.042, 0.026, 0.020],
+            [0.086, 0.045, 0.029, 0.021],
+            [0.082, 0.041, 0.027, 0.020],
+            [0.078, 0.033, 0.021, 0.018]
+        ]
+
         for obs in observations where obs.confidence >= 0.35 {
             guard let pts = try? obs.recognizedPoints(.all),
-                  let wristPt = pts[.wrist], wristPt.confidence > 0.2 else {
-                continue
-            }
+                  let wPt = pts[.wrist], wPt.confidence > 0.2 else { continue }
 
             let isRight: Bool
             if #available(iOS 15.0, *) {
                 switch obs.chirality {
                 case .right: isRight = true
                 case .left: isRight = false
-                default: isRight = wristPt.location.x >= 0.5
+                default: isRight = wPt.location.x >= 0.5
                 }
             } else {
-                isRight = wristPt.location.x >= 0.5
+                isRight = wPt.location.x >= 0.5
             }
-
             if isRight && rightTracked { continue }
             if !isRight && leftTracked { continue }
 
-            let handIdx = isRight ? 1 : 0
-            if let extracted = extractHandFeatures(
-                pts: pts,
+            var norm2D = [SIMD2<Float>](repeating: SIMD2<Float>(0.5, 0.5), count: 21)
+            var validCount = 0
+            for (k, jName) in orderedNames.enumerated() {
+                if let p = pts[jName], p.confidence > 0.12 {
+                    norm2D[k] = SIMD2<Float>(Float(p.location.x), 1.0 - Float(p.location.y))
+                    validCount += 1
+                }
+            }
+            guard validCount >= 14 else { continue }
+
+            // Escala base por cuerda máxima de la palma (invariante a inclinación)
+            var maxPxPerM: Float = 45.0
+            for (ia, ib, realM) in palmChordsMeters {
+                let dPx = simd_distance(
+                    SIMD2<Float>(norm2D[ia].x * imgW, norm2D[ia].y * imgH),
+                    SIMD2<Float>(norm2D[ib].x * imgW, norm2D[ib].y * imgH)
+                )
+                maxPxPerM = max(maxPxPerM, dPx / realM)
+            }
+
+            // Reconstrucción 3D con escorzo fuera del plano para que dedos doblados hacia la cámara no parezcan rectos
+            var synth3D = [SIMD3<Float>](repeating: .zero, count: 21)
+            for (fIdx, chain) in fingerChains.enumerated() {
+                for s in 0..<4 {
+                    let iA = chain[s]
+                    let iB = chain[s + 1]
+                    let dx = (norm2D[iB].x - norm2D[iA].x) * imgW / maxPxPerM
+                    let dy = (norm2D[iB].y - norm2D[iA].y) * imgH / maxPxPerM
+                    let len3D = segLengths[fIdx][s]
+                    let dzMag = sqrt(max(0.0, len3D * len3D - dx * dx - dy * dy))
+                    // En cámara trasera los dedos doblados se curvan alejándose del dorso (+z en marco MP)
+                    let dzSign: Float = (s == 0) ? 0.25 : 1.0
+                    synth3D[iB] = synth3D[iA] + SIMD3<Float>(dx, dy, dzMag * dzSign)
+                }
+            }
+
+            let built = buildPacketHandFrom3D(
+                norm2D: norm2D,
+                worldMP3D: synth3D,
                 isRight: isRight,
-                handIdx: handIdx,
+                handIdx: isRight ? 1 : 0,
+                confidenceScore: obs.confidence,
+                depthBuffer: depthBuffer,
                 imgW: imgW,
                 imgH: imgH,
                 fx: fx,
                 fy: fy,
                 cx: cx,
-                cy: cy,
-                obsConfidence: obs.confidence
-            ) {
-                if isRight {
-                    rightTracked = true
-                    rightFloats = extracted.floats
-                    rightButtons = extracted.buttons
-                    rightConf = extracted.confidence
-                } else {
-                    leftTracked = true
-                    leftFloats = extracted.floats
-                    leftButtons = extracted.buttons
-                    leftConf = extracted.confidence
-                }
+                cy: cy
+            )
+            anyLiDAR = anyLiDAR || built.usedLiDAR
+            if isRight {
+                rightTracked = true
+                rightFloats = built.floats
+                rightButtons = built.buttons
+                rightConf = built.confidence
+            } else {
+                leftTracked = true
+                leftFloats = built.floats
+                leftButtons = built.buttons
+                leftConf = built.confidence
             }
         }
 
+        emitOrClearHands(
+            timestampUs: timestampUs,
+            hasLiDAR: anyLiDAR || lidarEnabled,
+            leftTracked: leftTracked,
+            leftFloats: &leftFloats,
+            leftButtons: leftButtons,
+            leftConf: leftConf,
+            rightTracked: rightTracked,
+            rightFloats: &rightFloats,
+            rightButtons: rightButtons,
+            rightConf: rightConf
+        )
+    }
+
+    private func emitOrClearHands(
+        timestampUs: UInt64,
+        hasLiDAR: Bool,
+        leftTracked: Bool,
+        leftFloats: inout [Float],
+        leftButtons: UInt8,
+        leftConf: UInt8,
+        rightTracked: Bool,
+        rightFloats: inout [Float],
+        rightButtons: UInt8,
+        rightConf: UInt8
+    ) {
         if leftTracked || rightTracked {
             hadHandsLastPass = true
-            ios_client_send_hands(
+            ios_client_send_hands_v2(
+                timestampUs,
+                hasLiDAR,
                 leftTracked,
                 &leftFloats,
                 leftButtons,
@@ -181,149 +604,8 @@ final class ARHeadTracker: NSObject, ARSessionDelegate {
             )
         } else if hadHandsLastPass {
             hadHandsLastPass = false
-            ios_client_send_hands(false, &leftFloats, 0, 0, false, &rightFloats, 0, 0)
+            stickAnchors = [nil, nil]
+            ios_client_send_hands_v2(timestampUs, hasLiDAR, false, &leftFloats, 0, 0, false, &rightFloats, 0, 0)
         }
-    }
-
-    private func extractHandFeatures(
-        pts: [VNHumanHandPoseObservation.JointName: VNRecognizedPoint],
-        isRight: Bool,
-        handIdx: Int,
-        imgW: Float,
-        imgH: Float,
-        fx: Float,
-        fy: Float,
-        cx: Float,
-        cy: Float,
-        obsConfidence: VNConfidence
-    ) -> (floats: [Float], buttons: UInt8, confidence: UInt8)? {
-        func pxPoint(_ name: VNHumanHandPoseObservation.JointName) -> SIMD2<Float>? {
-            guard let p = pts[name], p.confidence > 0.15 else { return nil }
-            // Vision: origen abajo-izquierda -> convertimos a píxeles de imagen
-            return SIMD2<Float>(Float(p.location.x) * imgW, (1.0 - Float(p.location.y)) * imgH)
-        }
-
-        guard let w2 = pxPoint(.wrist),
-              let iMcp2 = pxPoint(.indexMCP),
-              let mMcp2 = pxPoint(.middleMCP),
-              let pMcp2 = pxPoint(.littleMCP) else {
-            return nil
-        }
-
-        // Estimación métrica de profundidad Z a partir del triángulo rígido de la palma (~8.5 cm reales)
-        let d1 = simd_distance(w2, iMcp2)
-        let d2 = simd_distance(w2, pMcp2)
-        let d3 = simd_distance(iMcp2, pMcp2)
-        let palmSpanPx = max((d1 + d2 + d3) / 3.0, 18.0)
-        let depthM = min(max((0.084 * fx) / palmSpanPx, 0.18), 0.85)
-
-        func unproject(_ uv: SIMD2<Float>) -> SIMD3<Float> {
-            let x = ((uv.x - cx) / fx) * depthM
-            let y = ((cy - uv.y) / fy) * depthM
-            return SIMD3<Float>(x, y, -depthM)
-        }
-
-        let wrist3 = unproject(w2)
-        let iMcp3 = unproject(iMcp2)
-        let mMcp3 = unproject(mMcp2)
-        let pMcp3 = unproject(pMcp2)
-
-        // Orientación 3D de la muñeca alineada al marco neutro OpenVR (handshake pose:
-        // dedos hacia -Z_ctrl, pulgar/índice hacia +Y_ctrl, X_ctrl = Y_ctrl x Z_ctrl)
-        let forwardDir = simd_length(mMcp3 - wrist3) > 1e-4 ? simd_normalize(mMcp3 - wrist3) : SIMD3<Float>(0, 0, -1)
-        let zCtrl = -forwardDir
-        let upRaw = iMcp3 - pMcp3
-        let upProj = upRaw - simd_dot(upRaw, zCtrl) * zCtrl
-        let yCtrl = simd_length(upProj) > 1e-4 ? simd_normalize(upProj) : SIMD3<Float>(0, 1, 0)
-        let xCtrl = simd_normalize(simd_cross(yCtrl, zCtrl))
-        let rotMat = simd_float3x3(columns: (xCtrl, yCtrl, zCtrl))
-        let wristQuat = simd_normalize(simd_quatf(rotMat))
-        // Compensa el offset interno de 15 cm del hueso wrist de OpenVR para que rote sobre tu muñeca real
-        let ctrlOrigin = wrist3 - zCtrl * 0.15
-
-        // Flexión articular por falange (15 ángulos)
-        let chains: [[VNHumanHandPoseObservation.JointName]] = [
-            [.wrist, .thumbCMC, .thumbMP, .thumbIP, .thumbTip],
-            [.wrist, .indexMCP, .indexPIP, .indexDIP, .indexTip],
-            [.wrist, .middleMCP, .middlePIP, .middleDIP, .middleTip],
-            [.wrist, .ringMCP, .ringPIP, .ringDIP, .ringTip],
-            [.wrist, .littleMCP, .littlePIP, .littleDIP, .littleTip]
-        ]
-
-        var curls = [Float](repeating: 0.1, count: 15)
-        for (fIdx, chain) in chains.enumerated() {
-            let p3 = chain.map { pxPoint($0).map(unproject) }
-            for j in 0..<3 {
-                if let a = p3[j], let b = p3[j + 1], let c = p3[j + 2] {
-                    let v1 = b - a
-                    let v2 = c - b
-                    let l1 = simd_length(v1)
-                    let l2 = simd_length(v2)
-                    if l1 > 1e-4 && l2 > 1e-4 {
-                        let cosAng = min(max(simd_dot(v1 / l1, v2 / l2), -1.0), 1.0)
-                        let angle = acos(cosAng)
-                        let maxBend: Float = (fIdx == 0) ? 1.05 : 1.45
-                        curls[fIdx * 3 + j] = min(max((angle - 0.08) / maxBend, 0.0), 1.0)
-                    }
-                }
-            }
-        }
-
-        // Gestos de pellizco y agarre
-        let thumbTip = pxPoint(.thumbTip).map(unproject)
-        let indexTip = pxPoint(.indexTip).map(unproject)
-        let middleTip = pxPoint(.middleTip).map(unproject)
-        let ringTip = pxPoint(.ringTip).map(unproject)
-        let littleTip = pxPoint(.littleTip).map(unproject)
-
-        var trigger: Float = 0.0
-        if let tt = thumbTip, let it = indexTip {
-            let d = simd_distance(tt, it)
-            trigger = min(max((0.055 - d) / 0.033, 0.0), 1.0)
-        }
-
-        let grip = min(max((curls[6] + curls[7] + curls[9] + curls[10] + curls[12] + curls[13]) / 6.0, 0.0), 1.0)
-
-        var buttons: UInt8 = 0
-        if let tt = thumbTip, let rt = ringTip, simd_distance(tt, rt) < 0.026 {
-            buttons |= 1 << 0 // A / X
-        }
-        if let tt = thumbTip, let lt = littleTip, simd_distance(tt, lt) < 0.026 {
-            buttons |= 1 << 1 // B / Y
-        }
-
-        var stickX: Float = 0.0
-        var stickY: Float = 0.0
-        if let tt = thumbTip, let mt = middleTip, simd_distance(tt, mt) < 0.027 {
-            if let anchor = stickAnchors[handIdx] {
-                let delta = wrist3 - anchor
-                stickX = min(max(delta.x / 0.08, -1.0), 1.0)
-                stickY = min(max(-delta.z / 0.08, -1.0), 1.0)
-            } else {
-                stickAnchors[handIdx] = wrist3
-            }
-        } else {
-            stickAnchors[handIdx] = nil
-        }
-
-        var out = [Float](repeating: 0.0, count: 31)
-        out[0] = ctrlOrigin.x
-        out[1] = ctrlOrigin.y
-        out[2] = ctrlOrigin.z
-        out[3] = wristQuat.real
-        out[4] = wristQuat.imag.x
-        out[5] = wristQuat.imag.y
-        out[6] = wristQuat.imag.z
-        for k in 0..<15 {
-            out[7 + k] = curls[k]
-        }
-        // Splays 22..27 quedan en 0.0 por defecto en vista monocular rápida
-        out[27] = stickX
-        out[28] = stickY
-        out[29] = trigger
-        out[30] = grip
-
-        let confByte = UInt8(min(max(Int(obsConfidence * 255.0), 1), 255))
-        return (out, buttons, confByte)
     }
 }

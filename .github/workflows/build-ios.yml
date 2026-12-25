@@ -21,6 +21,12 @@ jobs:
         run: |
           cargo build -p ios-client-ffi --target aarch64-apple-ios --release
 
+      - name: Download MediaPipe 3D HandLandmarker model bundle
+        run: |
+          mkdir -p ios/SteamVRJoyCon/Resources
+          curl -fsSL "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
+            -o ios/SteamVRJoyCon/Resources/hand_landmarker.task
+
       - name: Generate Xcode project via XcodeGen
         run: |
           brew install xcodegen

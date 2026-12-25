@@ -17,15 +17,19 @@ void ios_client_send_pose(
     double qz
 );
 
-// Envía estado esquelético de manos detectado por Apple Vision en el iPhone (31 floats por mano):
-// [0..3]=pos(x,y,z), [3..7]=rot(w,x,y,z), [7..22]=15 curls, [22..27]=5 splays, [27..31]=sx,sy,trigger,grip
-void ios_client_send_hands(
+// Envía paquete v2 `SVRJ_HND` (308 bytes) desde iOS (MediaPipe 3D + LiDAR / PnP):
+// 35 floats por mano:
+// [0..3]=pos(x,y,z), [3..7]=rot(w,x,y,z), [7..9]=ray_uv(rx,ry), [9]=palm_view_cos, [10]=depth_quality,
+// [11..26]=15 curls, [26..31]=5 splays, [31..35]=sx,sy,trigger,grip
+void ios_client_send_hands_v2(
+    uint64_t timestamp_us,
+    bool has_lidar,
     bool left_tracked,
-    const float* left_floats31,
+    const float* left_floats35,
     uint8_t left_buttons,
     uint8_t left_confidence,
     bool right_tracked,
-    const float* right_floats31,
+    const float* right_floats35,
     uint8_t right_buttons,
     uint8_t right_confidence
 );

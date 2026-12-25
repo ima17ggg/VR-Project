@@ -126,6 +126,7 @@ impl UdpStreamer {
         if let Ok(mut pose) = self.latest_pose.lock() {
             pose.pos = [0.0, 1.45, 0.0];
         }
+        self.hand_tracker.reset_calibration();
     }
 
     fn recv_loop(&self) {
@@ -177,6 +178,7 @@ impl UdpStreamer {
                     if let Ok(mut pose_guard) = self.latest_pose.lock() {
                         *pose_guard = pose;
                     }
+                    self.hand_tracker.record_head_pose(pose);
                 }
             }
         }

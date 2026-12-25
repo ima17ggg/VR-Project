@@ -1,4 +1,6 @@
 mod hand_tracker;
+mod kabsch;
+mod one_euro;
 mod udp_streamer;
 
 use hand_tracker::OpticalHandTracker;

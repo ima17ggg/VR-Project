@@ -8,3 +8,4 @@
 capture.h264
 *.pdb
 *.ilk
+*.task

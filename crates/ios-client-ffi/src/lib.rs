@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vr_protocol::{
     HandTrackingPacket, HeadPose6DoF, SingleHandState, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC,
-    HAND_FLAG_HEAD_LOCAL_SPACE, HAND_FLAG_LEFT_TRACKED, HAND_FLAG_RIGHT_TRACKED,
-    HAND_SOURCE_IOS_VISION,
+    HAND_FLAG_HAS_LIDAR_DEPTH, HAND_FLAG_HEAD_LOCAL_SPACE, HAND_FLAG_LEFT_TRACKED,
+    HAND_FLAG_RIGHT_TRACKED, HAND_SOURCE_IOS_CAMERA,
 };
 
 pub type VideoFrameCallback = extern "C" fn(data: *const u8, len: usize, is_keyframe: bool);
@@ -67,10 +67,6 @@ fn collect_discovery_replies(sock: &UdpSocket, found: &mut BTreeMap<IpAddr, Stri
     }
 }
 
-/// Escanea la red Wi-Fi buscando PCs con SteamVR abierto.
-/// Escribe las PCs encontradas en `out_list_buf` con formato `"NOMBRE_PC|IP\n"`
-/// y devuelve cuántas PCs encontró (`0` = No encontrado).
-///
 /// # Safety
 /// `out_list_buf` debe apuntar a un buffer escribible de al menos `buf_len` bytes.
 #[no_mangle]
@@ -186,8 +182,6 @@ pub unsafe extern "C" fn ios_client_discover_pcs(
     count
 }
 
-/// Conecta con el servidor UDP de la PC seleccionada y registra el callback H.264.
-///
 /// # Safety
 /// `pc_ip` debe ser una cadena C válida terminada en nulo (`\0`).
 #[no_mangle]
@@ -278,7 +272,7 @@ pub extern "C" fn ios_client_send_pose(
     let _ = client.socket.send_to(&pkt, target);
 }
 
-unsafe fn parse_hand_floats31(
+unsafe fn parse_hand_floats35(
     ptr: *const f32,
     buttons: u8,
     confidence: u8,
@@ -286,45 +280,49 @@ unsafe fn parse_hand_floats31(
     if ptr.is_null() {
         return SingleHandState::default();
     }
-    let f = unsafe { std::slice::from_raw_parts(ptr, 31) };
+    let f = unsafe { std::slice::from_raw_parts(ptr, 35) };
     let mut curls = [[0.0f32; 3]; 5];
     for finger in 0..5 {
         for joint in 0..3 {
-            curls[finger][joint] = f[7 + finger * 3 + joint].clamp(0.0, 1.0);
+            curls[finger][joint] = f[11 + finger * 3 + joint].clamp(0.0, 1.0);
         }
     }
     let mut splays = [0.0f32; 5];
     for finger in 0..5 {
-        splays[finger] = f[22 + finger].clamp(-1.0, 1.0);
+        splays[finger] = f[26 + finger].clamp(-1.0, 1.0);
     }
 
     SingleHandState {
         pos: [f[0], f[1], f[2]],
         rot: [f[3], f[4], f[5], f[6]],
+        ray_uv: [f[7], f[8]],
+        palm_view_cos: f[9].clamp(0.02, 1.0),
+        depth_quality: f[10].clamp(0.05, 1.0),
         joint_curls: curls,
         finger_splays: splays,
-        stick_x: f[27].clamp(-1.0, 1.0),
-        stick_y: f[28].clamp(-1.0, 1.0),
-        trigger: f[29].clamp(0.0, 1.0),
-        grip: f[30].clamp(0.0, 1.0),
+        stick_x: f[31].clamp(-1.0, 1.0),
+        stick_y: f[32].clamp(-1.0, 1.0),
+        trigger: f[33].clamp(0.0, 1.0),
+        grip: f[34].clamp(0.0, 1.0),
         buttons,
         confidence,
     }
 }
 
-/// Envía el paquete UDP `SVRJ_HND` con las manos detectadas por Vision en el iPhone.
+/// Envía el paquete UDP v2 `SVRJ_HND` (308 bytes) desde iOS (MediaPipe 3D + LiDAR / PnP).
 ///
 /// # Safety
-/// Cuando `left_tracked` / `right_tracked` son `true`, los punteros correspondientes deben
-/// apuntar a al menos 31 valores `f32` válidos.
+/// Cuando `left_tracked` / `right_tracked` son `true`, los punteros deben apuntar a 35 `f32` válidos.
 #[no_mangle]
-pub unsafe extern "C" fn ios_client_send_hands(
+pub unsafe extern "C" fn ios_client_send_hands_v2(
+    timestamp_us: u64,
+    has_lidar: bool,
     left_tracked: bool,
-    left_floats31: *const f32,
+    left_floats35: *const f32,
     left_buttons: u8,
     left_confidence: u8,
     right_tracked: bool,
-    right_floats31: *const f32,
+    right_floats35: *const f32,
     right_buttons: u8,
     right_confidence: u8,
 ) {
@@ -336,6 +334,9 @@ pub unsafe extern "C" fn ios_client_send_hands(
     };
 
     let mut flags = HAND_FLAG_HEAD_LOCAL_SPACE;
+    if has_lidar {
+        flags |= HAND_FLAG_HAS_LIDAR_DEPTH;
+    }
     if left_tracked {
         flags |= HAND_FLAG_LEFT_TRACKED;
     }
@@ -344,19 +345,20 @@ pub unsafe extern "C" fn ios_client_send_hands(
     }
 
     let left = if left_tracked {
-        unsafe { parse_hand_floats31(left_floats31, left_buttons, left_confidence) }
+        unsafe { parse_hand_floats35(left_floats35, left_buttons, left_confidence) }
     } else {
         SingleHandState::default()
     };
     let right = if right_tracked {
-        unsafe { parse_hand_floats31(right_floats31, right_buttons, right_confidence) }
+        unsafe { parse_hand_floats35(right_floats35, right_buttons, right_confidence) }
     } else {
         SingleHandState::default()
     };
 
     let pkt = HandTrackingPacket {
-        source: HAND_SOURCE_IOS_VISION,
+        source: HAND_SOURCE_IOS_CAMERA,
         flags,
+        timestamp_us,
         hands: [left, right],
     };
     let bytes = pkt.to_le_bytes();

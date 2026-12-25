@@ -3,6 +3,10 @@ options:
   bundleIdPrefix: com.customvr
   deploymentTarget:
     iOS: "16.0"
+packages:
+  mediapipe:
+    url: https://github.com/google-ai-edge/mediapipe
+    from: 0.10.14
 targets:
   SteamVRJoyCon:
     type: application
@@ -16,7 +20,7 @@ targets:
       path: SteamVRJoyCon/Info.plist
       properties:
         CFBundleDisplayName: "SteamVR JoyCon"
-        NSCameraUsageDescription: "Necesario para el tracking 6DoF de tu cabeza con ARKit"
+        NSCameraUsageDescription: "Necesario para el tracking 6DoF de tu cabeza y manos 3D (ARKit + LiDAR + MediaPipe)"
         NSLocalNetworkUsageDescription: "Necesario para recibir video UDP de baja latencia desde SteamVR en tu PC"
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeRight
@@ -24,6 +28,8 @@ targets:
         UIStatusBarHidden: true
         UILaunchScreen: {}
     dependencies:
+      - package: mediapipe
+        product: MediaPipeTasksVision
       - sdk: ARKit.framework
       - sdk: Vision.framework
       - sdk: Metal.framework
@@ -41,3 +47,4 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lios_client_ffi"
+          - "-lc++"
