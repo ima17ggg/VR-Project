@@ -8,7 +8,11 @@ use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use vr_protocol::{HeadPose6DoF, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC};
+use vr_protocol::{
+    HandTrackingPacket, HeadPose6DoF, SingleHandState, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC,
+    HAND_FLAG_HEAD_LOCAL_SPACE, HAND_FLAG_LEFT_TRACKED, HAND_FLAG_RIGHT_TRACKED,
+    HAND_SOURCE_IOS_VISION,
+};
 
 pub type VideoFrameCallback = extern "C" fn(data: *const u8, len: usize, is_keyframe: bool);
 
@@ -93,7 +97,6 @@ pub unsafe extern "C" fn ios_client_discover_pcs(
     let local_octets = detect_local_ipv4();
     let total_deadline = Instant::now() + Duration::from_millis(timeout_ms.max(400) as u64);
 
-    // Hacemos hasta 2 pasadas dentro del timeout por si iOS muestra el permiso de Red Local en la primera
     for pass in 0..2 {
         if Instant::now() >= total_deadline {
             break;
@@ -114,7 +117,6 @@ pub unsafe extern "C" fn ios_client_discover_pcs(
             thread::sleep(Duration::from_millis(5));
         }
 
-        // Barrido Unicast de la subred /24 (compatible con Sideloadly / Apple ID gratuito)
         if found.is_empty() {
             if let Some([a, b, c, my_host]) = local_octets {
                 for host in 1u8..=254u8 {
@@ -132,7 +134,6 @@ pub unsafe extern "C" fn ios_client_discover_pcs(
             }
         }
 
-        // Si ya respondió al menos una PC, esperamos 100ms extra por si hay otra PC en la red y terminamos rápido
         if !found.is_empty() {
             let settle = Instant::now();
             while settle.elapsed() < Duration::from_millis(100) {
@@ -142,7 +143,6 @@ pub unsafe extern "C" fn ios_client_discover_pcs(
             break;
         }
 
-        // Espera entre pasadas hasta agotar la mitad o el final del timeout
         let pass_wait_ms = if pass == 0 {
             (timeout_ms / 2).max(250) as u64
         } else {
@@ -276,4 +276,89 @@ pub extern "C" fn ios_client_send_pose(
     pkt[..56].copy_from_slice(&pose.to_le_bytes());
     pkt[56] = 2;
     let _ = client.socket.send_to(&pkt, target);
+}
+
+unsafe fn parse_hand_floats31(
+    ptr: *const f32,
+    buttons: u8,
+    confidence: u8,
+) -> SingleHandState {
+    if ptr.is_null() {
+        return SingleHandState::default();
+    }
+    let f = unsafe { std::slice::from_raw_parts(ptr, 31) };
+    let mut curls = [[0.0f32; 3]; 5];
+    for finger in 0..5 {
+        for joint in 0..3 {
+            curls[finger][joint] = f[7 + finger * 3 + joint].clamp(0.0, 1.0);
+        }
+    }
+    let mut splays = [0.0f32; 5];
+    for finger in 0..5 {
+        splays[finger] = f[22 + finger].clamp(-1.0, 1.0);
+    }
+
+    SingleHandState {
+        pos: [f[0], f[1], f[2]],
+        rot: [f[3], f[4], f[5], f[6]],
+        joint_curls: curls,
+        finger_splays: splays,
+        stick_x: f[27].clamp(-1.0, 1.0),
+        stick_y: f[28].clamp(-1.0, 1.0),
+        trigger: f[29].clamp(0.0, 1.0),
+        grip: f[30].clamp(0.0, 1.0),
+        buttons,
+        confidence,
+    }
+}
+
+/// Envía el paquete UDP `SVRJ_HND` con las manos detectadas por Vision en el iPhone.
+///
+/// # Safety
+/// Cuando `left_tracked` / `right_tracked` son `true`, los punteros correspondientes deben
+/// apuntar a al menos 31 valores `f32` válidos.
+#[no_mangle]
+pub unsafe extern "C" fn ios_client_send_hands(
+    left_tracked: bool,
+    left_floats31: *const f32,
+    left_buttons: u8,
+    left_confidence: u8,
+    right_tracked: bool,
+    right_floats31: *const f32,
+    right_buttons: u8,
+    right_confidence: u8,
+) {
+    let Some(client) = CLIENT.get() else {
+        return;
+    };
+    let Ok(target) = client.pc_addr.lock().map(|g| *g) else {
+        return;
+    };
+
+    let mut flags = HAND_FLAG_HEAD_LOCAL_SPACE;
+    if left_tracked {
+        flags |= HAND_FLAG_LEFT_TRACKED;
+    }
+    if right_tracked {
+        flags |= HAND_FLAG_RIGHT_TRACKED;
+    }
+
+    let left = if left_tracked {
+        unsafe { parse_hand_floats31(left_floats31, left_buttons, left_confidence) }
+    } else {
+        SingleHandState::default()
+    };
+    let right = if right_tracked {
+        unsafe { parse_hand_floats31(right_floats31, right_buttons, right_confidence) }
+    } else {
+        SingleHandState::default()
+    };
+
+    let pkt = HandTrackingPacket {
+        source: HAND_SOURCE_IOS_VISION,
+        flags,
+        hands: [left, right],
+    };
+    let bytes = pkt.to_le_bytes();
+    let _ = client.socket.send_to(&bytes, target);
 }

@@ -21,19 +21,21 @@ void vr_bridge_send_video_frame(
     bool is_keyframe
 );
 
-// Se agrega a cpp/steamvr-driver/include/vr_rust_bridge.h
 struct ControllerStateC {
-    bool connected;      // Si el Joy-Con aún no se conecta por Bluetooth, SteamVR lo muestra apagado sin fallar
-    double pos[3];       // X, Y, Z calculados por arm_kinematics
-    double rot[4];       // Cuaternión W, X, Y, Z a 200 Hz
-    float stick_x;       // -1.0 a +1.0
-    float stick_y;       // -1.0 a +1.0
-    float trigger;       // 0.0 a 1.0 (ZL / ZR)
-    float grip;          // 0.0 a 1.0 (L / R)
-    bool btn_primary;    // X (izq) / A (der)
-    bool btn_secondary;  // Y (izq) / B (der)
-    bool btn_system;     // - (izq) / + (der)
-    bool btn_stick;      // Click del stick
+    bool connected;          // Si la mano o el mando están activos en la sesión
+    bool has_skeleton;       // Si posee datos de articulación esquelética de dedos
+    double pos[3];           // X, Y, Z en espacio mundo SteamVR (metros)
+    double rot[4];           // Cuaternión W, X, Y, Z
+    float stick_x;           // -1.0 a +1.0
+    float stick_y;           // -1.0 a +1.0
+    float trigger;           // 0.0 a 1.0
+    float grip;              // 0.0 a 1.0
+    float joint_curls[5][3]; // [pulgar..meñique][proximal, intermedia, distal] (0.0 .. 1.0)
+    float finger_splays[5];  // Apertura lateral de cada dedo (-1.0 .. +1.0)
+    bool btn_primary;        // X (izq) / A (der)
+    bool btn_secondary;      // Y (izq) / B (der)
+    bool btn_system;         // Menú / Sistema
+    bool btn_stick;          // Click del stick
 };
 
 // hand: 0 = Izquierda, 1 = Derecha

@@ -24,6 +24,7 @@ add_library(driver_iosjoycon SHARED
     src/driver_provider.cpp
     src/virtual_hmd.cpp
     src/joycon_controller.cpp
+    src/hand_skeleton.cpp
     src/nvenc_encoder.cpp
 )
 

@@ -1,10 +1,11 @@
+use crate::hand_tracker::OpticalHandTracker;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vr_protocol::{
-    HeadPose6DoF, VideoChunkHeader, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC,
-    MAX_VIDEO_CHUNK_PAYLOAD,
+    HandTrackingPacket, HeadPose6DoF, VideoChunkHeader, DISCOVERY_REQ_MAGIC, DISCOVERY_RES_MAGIC,
+    HAND_TRACKING_MAGIC, MAX_VIDEO_CHUNK_PAYLOAD,
 };
 
 /// Estabilizador de posición 6DoF contra pérdida de cámara en ARKit (cuando el iPhone está dentro
@@ -67,11 +68,15 @@ pub struct UdpStreamer {
     ios_addr: Mutex<Option<SocketAddr>>,
     latest_pose: Mutex<HeadPose6DoF>,
     stabilizer: Mutex<PositionStabilizer>,
+    hand_tracker: Arc<OpticalHandTracker>,
     discovery_reply: Vec<u8>,
 }
 
 impl UdpStreamer {
-    pub fn bind_and_start(port: u16) -> Result<Arc<Self>, std::io::Error> {
+    pub fn bind_and_start(
+        port: u16,
+        hand_tracker: Arc<OpticalHandTracker>,
+    ) -> Result<Arc<Self>, std::io::Error> {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
         socket.set_nonblocking(false)?;
 
@@ -102,6 +107,7 @@ impl UdpStreamer {
                 rot: [1.0, 0.0, 0.0, 0.0],
             }),
             stabilizer: Mutex::new(PositionStabilizer::new(base_height)),
+            hand_tracker,
             discovery_reply,
         });
 
@@ -123,9 +129,9 @@ impl UdpStreamer {
     }
 
     fn recv_loop(&self) {
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 1024];
         while let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) {
-            // Responde al ping de auto-descubrimiento con el nombre de esta PC (COMPUTERNAME)
+            // 1. Responde al ping de auto-descubrimiento con el nombre de esta PC (COMPUTERNAME)
             if len >= DISCOVERY_REQ_MAGIC.len()
                 && &buf[..DISCOVERY_REQ_MAGIC.len()] == DISCOVERY_REQ_MAGIC
             {
@@ -133,30 +139,44 @@ impl UdpStreamer {
                 continue;
             }
 
-            if let Ok(mut addr_guard) = self.ios_addr.lock() {
-                *addr_guard = Some(src_addr);
+            // 2. Paquete de Hand Tracking + Esqueleto de dedos (desde Webcam de PC o Vision del iPhone).
+            // IMPORTANTE: No sobreescribir `ios_addr` cuando el paquete viene de 127.0.0.1 (Webcam PC).
+            if len >= HAND_TRACKING_MAGIC.len()
+                && &buf[..HAND_TRACKING_MAGIC.len()] == HAND_TRACKING_MAGIC
+            {
+                if let Some(hand_pkt) = HandTrackingPacket::from_le_bytes(&buf[..len]) {
+                    self.hand_tracker.ingest_packet(hand_pkt);
+                }
+                continue;
             }
 
-            if let Some(mut pose) = HeadPose6DoF::from_le_bytes(&buf[..len]) {
-                let is_v1_packet = len == HeadPose6DoF::WIRE_SIZE;
-                if is_v1_packet {
-                    let [w, x, y, z] = pose.rot;
-                    let s = std::f64::consts::FRAC_1_SQRT_2;
-                    pose.rot = [
-                        (w - z) * s,
-                        (x + y) * s,
-                        (y - x) * s,
-                        (w + z) * s,
-                    ];
+            // 3. Telemetría 6DoF de cabeza enviada por el iPhone (56 bytes v1 o 57 bytes v2)
+            if len == HeadPose6DoF::WIRE_SIZE || len == HeadPose6DoF::WIRE_SIZE + 1 {
+                if let Ok(mut addr_guard) = self.ios_addr.lock() {
+                    *addr_guard = Some(src_addr);
                 }
 
-                // Estabiliza X/Y/Z para que el avatar jamás salga volando por el techo
-                if let Ok(mut stab) = self.stabilizer.lock() {
-                    pose.pos = stab.filter(pose.pos);
-                }
+                if let Some(mut pose) = HeadPose6DoF::from_le_bytes(&buf[..len]) {
+                    let is_v1_packet = len == HeadPose6DoF::WIRE_SIZE;
+                    if is_v1_packet {
+                        let [w, x, y, z] = pose.rot;
+                        let s = std::f64::consts::FRAC_1_SQRT_2;
+                        pose.rot = [
+                            (w - z) * s,
+                            (x + y) * s,
+                            (y - x) * s,
+                            (w + z) * s,
+                        ];
+                    }
 
-                if let Ok(mut pose_guard) = self.latest_pose.lock() {
-                    *pose_guard = pose;
+                    // Estabiliza X/Y/Z para que el avatar jamás salga volando por el techo
+                    if let Ok(mut stab) = self.stabilizer.lock() {
+                        pose.pos = stab.filter(pose.pos);
+                    }
+
+                    if let Ok(mut pose_guard) = self.latest_pose.lock() {
+                        *pose_guard = pose;
+                    }
                 }
             }
         }

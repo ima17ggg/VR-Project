@@ -8,9 +8,24 @@ Sistema de streaming VR de ultra-baja latencia desde **SteamVR (Windows + NVIDIA
 - `crates/pc-bridge-ffi`: Puente estático en Rust (`pc_bridge_ffi.lib`) enlazado dentro del driver C++ de SteamVR.
 - `crates/ios-client-ffi`: Cliente UDP y `JitterBuffer` en Rust para iOS (`libios_client_ffi.a`).
 - `cpp/steamvr-driver`: Driver C++ OpenVR (`IVRVirtualDisplay` + DirectX 11 + `h264_nvenc` para NVIDIA RTX 2000 Ada).
-- `ios/`: App nativa iOS (`ARKit` 6DoF + `VideoToolbox` Annex-B -> AVCC + `Metal` con shader de distorsión de lentes VR).
+- `ios/`: App nativa iOS (`ARKit` 6DoF + `Vision` Hand Tracking + `VideoToolbox` Annex-B -> AVCC + `Metal` con shader de distorsión de lentes VR).
+- `tools/hand-tracker/pc_hand_tracker.py` y `tools/start_hand_tracking.bat`: Tracker óptico de manos y esqueleto de **31 huesos OpenVR** usando la cámara web de la PC (`MediaPipe HandLandmarker`).
 - `tools/pc-test-viewer`: Cliente local en Windows para probar el streaming H.264 y movimiento de cámara en SteamVR sin usar el iPhone todavía.
 - `tools/register_driver.bat`: Registra el driver en SteamVR usando `vrpathreg.exe`.
+
+## Hand Tracking + Esqueleto de 31 Huesos (Cámara de PC + iPhone)
+
+El driver `driver_iosjoycon.dll` expone `CreateSkeletonComponent` con nivel **`VRSkeletalTracking_Full`** (31 huesos `VRBoneTransform_t` por mano) para mover cada dedo y falange individualmente en **SteamVR, VRChat, Roblox y Vivecraft**:
+
+1. Abre **SteamVR** y conecta tu iPhone con la app del visor.
+2. Ejecuta **`tools\start_hand_tracking.bat`** en tu PC para activar el seguimiento de manos con tu webcam:
+   - **Pellizco Índice + Pulgar:** Gatillo (`Trigger` / clic en menús).
+   - **Cerrar Medio + Anular + Meñique:** Agarre (`Grip`).
+   - **Pellizco Medio + Pulgar + mover la mano:** Joystick virtual en el aire (caminar con mano izq. / girar con mano der.).
+   - **Pellizco Anular + Pulgar:** Botón `A` (der.) / `X` (izq.).
+   - **Pellizco Meñique + Pulgar:** Botón `B` (der.) / `Y` (izq.).
+   - Teclas en la vista previa: **`R`** para recentrar tus manos, **`H`** para invertir mano Izq/Der, **`Q`** para salir.
+3. Si recompilas e instalas la nueva `.ipa` en tu iPhone y tu carcasa VR deja libre la cámara trasera del iPhone, **Apple Vision** también enviará las articulaciones de tus manos automáticamente y el driver las fusionará con la cámara de la PC.
 
 ## Cómo compilar en Windows (PC Driver)
 

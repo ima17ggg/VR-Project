@@ -1,4 +1,5 @@
 #include "joycon_controller.hpp"
+#include "hand_skeleton.hpp"
 #include "vr_rust_bridge.h"
 #include <cmath>
 
@@ -59,6 +60,18 @@ vr::EVRInitError JoyConControllerDriver::Activate(uint32_t unObjectId) {
     input->CreateScalarComponent(props, "/input/grip/value", &m_gripVal,
                                  vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
     input->CreateBooleanComponent(props, "/input/grip/touch", &m_gripTouch);
+
+    // Esqueleto completo de 31 huesos (OpenVR Skeletal Input - nivel Full para articulación dedo por dedo)
+    input->CreateSkeletonComponent(
+        props,
+        m_isRight ? "/input/skeleton/right" : "/input/skeleton/left",
+        m_isRight ? "/skeleton/hand/right" : "/skeleton/hand/left",
+        "/pose/raw",
+        vr::VRSkeletalTracking_Full,
+        nullptr,
+        0,
+        &m_skeleton
+    );
 
     input->CreateHapticComponent(props, "/output/haptic", &m_haptic);
     return vr::VRInitError_None;
@@ -126,8 +139,8 @@ void JoyConControllerDriver::RunFrame() {
     }
 
     auto* input = vr::VRDriverInput();
-    bool triggerPressed = st.trigger > 0.5f;
-    bool gripPressed = st.grip > 0.5f;
+    bool triggerPressed = st.trigger > 0.55f;
+    bool gripPressed = st.grip > 0.55f;
 
     input->UpdateBooleanComponent(m_btnPrimary, st.btn_primary, 0.0);
     input->UpdateBooleanComponent(m_btnPrimaryTouch, st.btn_primary, 0.0);
@@ -135,25 +148,46 @@ void JoyConControllerDriver::RunFrame() {
     input->UpdateBooleanComponent(m_btnSecondaryTouch, st.btn_secondary, 0.0);
     input->UpdateBooleanComponent(m_btnSystem, st.btn_system, 0.0);
 
-    // IMPORTANTE PARA VRCHAT:
-    // En Oculus Touch, si TODOS los sensores capacitivos (/touch) están en false, VRChat activa
-    // el gesto "HandOpen" (Gesture = 2), que en casi todos los avatares cambia la cara a ojos
-    // cerrados y boca abierta. Al mantener pulgar e índice en reposo capacitivo (true por defecto),
-    // el avatar permanece en estado Neutral (Gesture = 0 = expresión facial normal).
-    // Si presionas solo Grip (L/R) sin Trigger, soltamos trigger/touch para hacer el gesto de Apuntar (Point).
-    bool restingThumbTouch = true;
-    bool restingIndexTouch = !gripPressed || triggerPressed;
+    bool thumbTouch = true;
+    bool indexTouch = !gripPressed || triggerPressed;
+    if (st.has_skeleton) {
+        float thumbAvg = (st.joint_curls[0][0] + st.joint_curls[0][1] + st.joint_curls[0][2]) / 3.0f;
+        float indexAvg = (st.joint_curls[1][0] + st.joint_curls[1][1] + st.joint_curls[1][2]) / 3.0f;
+        thumbTouch = thumbAvg > 0.30f || st.btn_stick || std::fabs(st.stick_x) > 0.1f || std::fabs(st.stick_y) > 0.1f;
+        indexTouch = indexAvg > 0.25f || triggerPressed;
+    }
 
     input->UpdateBooleanComponent(m_btnStick, st.btn_stick, 0.0);
-    input->UpdateBooleanComponent(m_btnStickTouch, restingThumbTouch, 0.0);
-    input->UpdateBooleanComponent(m_thumbrestTouch, restingThumbTouch, 0.0);
+    input->UpdateBooleanComponent(m_btnStickTouch, thumbTouch, 0.0);
+    input->UpdateBooleanComponent(m_thumbrestTouch, thumbTouch, 0.0);
     input->UpdateScalarComponent(m_stickX, st.stick_x, 0.0);
     input->UpdateScalarComponent(m_stickY, st.stick_y, 0.0);
 
     input->UpdateScalarComponent(m_triggerVal, st.trigger, 0.0);
     input->UpdateBooleanComponent(m_triggerClick, triggerPressed, 0.0);
-    input->UpdateBooleanComponent(m_triggerTouch, restingIndexTouch, 0.0);
+    input->UpdateBooleanComponent(m_triggerTouch, indexTouch, 0.0);
 
     input->UpdateScalarComponent(m_gripVal, st.grip, 0.0);
-    input->UpdateBooleanComponent(m_gripTouch, gripPressed, 0.0);
+    input->UpdateBooleanComponent(m_gripTouch, gripPressed || st.grip > 0.25f, 0.0);
+
+    if (m_skeleton != vr::k_ulInvalidInputComponentHandle) {
+        vr::VRBoneTransform_t bonesFree[kOpenVRHandBoneCount];
+        vr::VRBoneTransform_t bonesCtrl[kOpenVRHandBoneCount];
+
+        ComputeOpenVRHandSkeleton(m_isRight, false, st.joint_curls, st.finger_splays, bonesFree);
+        ComputeOpenVRHandSkeleton(m_isRight, true, st.joint_curls, st.finger_splays, bonesCtrl);
+
+        input->UpdateSkeletonComponent(
+            m_skeleton,
+            vr::VRSkeletalMotionRange_WithoutController,
+            bonesFree,
+            kOpenVRHandBoneCount
+        );
+        input->UpdateSkeletonComponent(
+            m_skeleton,
+            vr::VRSkeletalMotionRange_WithController,
+            bonesCtrl,
+            kOpenVRHandBoneCount
+        );
+    }
 }

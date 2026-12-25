@@ -25,6 +25,7 @@ targets:
         UILaunchScreen: {}
     dependencies:
       - sdk: ARKit.framework
+      - sdk: Vision.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: VideoToolbox.framework

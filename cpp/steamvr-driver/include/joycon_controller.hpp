@@ -23,6 +23,7 @@ private:
     vr::VRInputComponentHandle_t m_triggerTouch = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_gripVal = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_gripTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_skeleton = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_haptic = vr::k_ulInvalidInputComponentHandle;
 
 public:
