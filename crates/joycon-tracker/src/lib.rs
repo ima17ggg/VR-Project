@@ -4,8 +4,8 @@ pub mod imu_fusion;
 
 use arm_kinematics::estimate_hand_position;
 use hid_driver::{
-    initialize_joycon, parse_report_0x30, send_rumble, wake_imu_nonblocking, JoyConCalibration,
-    JOYCON_L_PID, JOYCON_R_PID, NINTENDO_VID,
+    initialize_joycon, parse_joycon_report, send_enable_imu, send_full_report_mode, send_rumble,
+    JoyConCalibration, JOYCON_L_PID, JOYCON_R_PID, NINTENDO_VID,
 };
 use hidapi::{HidApi, HidDevice};
 use imu_fusion::ImuFusion;
@@ -52,13 +52,30 @@ struct ActiveJoyCon {
     fusion: ImuFusion,
     last_packet_at: Instant,
     last_valid_imu_at: Option<Instant>,
-    last_keepalive_at: Instant,
+    last_write_at: Instant,
+    last_recovery_at: Instant,
+    recovery_step: u8,
+    consecutive_basic_0x3f: u32,
     consecutive_zero_imu: u32,
+    consecutive_read_errors: u32,
     was_recenter_pressed: bool,
     rumble_stop_at: Option<Instant>,
     stick_warmup_samples: u32,
     stick_warmup_sum: [f32; 2],
     initial_yaw_synced: bool,
+}
+
+fn open_joycon_device(api: &HidApi, pid: u16) -> Option<HidDevice> {
+    // Recorre todas las interfaces HID presentes para este VID/PID (evita fallar si Windows HidBth
+    // dejó una ruta fantasma previa tras una reconexión Bluetooth del Joy-Con R).
+    for info in api.device_list() {
+        if info.vendor_id() == NINTENDO_VID && info.product_id() == pid {
+            if let Ok(dev) = info.open_device(api) {
+                return Some(dev);
+            }
+        }
+    }
+    api.open(NINTENDO_VID, pid).ok()
 }
 
 pub struct JoyConManager {
@@ -134,12 +151,12 @@ impl JoyConManager {
 
         loop {
             if (devices[0].is_none() || devices[1].is_none())
-                && last_scan.elapsed() >= Duration::from_secs(2)
+                && last_scan.elapsed() >= Duration::from_millis(1200)
             {
                 let _ = api.refresh_devices();
                 for (idx, pid) in [(0usize, JOYCON_L_PID), (1usize, JOYCON_R_PID)] {
                     if devices[idx].is_none() {
-                        if let Ok(dev) = api.open(NINTENDO_VID, pid) {
+                        if let Some(dev) = open_joycon_device(&api, pid) {
                             let mut pkt_num = 0u8;
                             let cal = initialize_joycon(&dev, &mut pkt_num, idx == 1);
                             let now = Instant::now();
@@ -150,8 +167,12 @@ impl JoyConManager {
                                 fusion: ImuFusion::new(),
                                 last_packet_at: now,
                                 last_valid_imu_at: None,
-                                last_keepalive_at: now,
+                                last_write_at: now,
+                                last_recovery_at: now,
+                                recovery_step: 0,
+                                consecutive_basic_0x3f: 0,
                                 consecutive_zero_imu: 0,
+                                consecutive_read_errors: 0,
                                 was_recenter_pressed: false,
                                 rumble_stop_at: None,
                                 stick_warmup_samples: 0,
@@ -170,42 +191,76 @@ impl JoyConManager {
                 let mut disconnected = false;
 
                 if let Some(jc) = devices[idx].as_mut() {
-                    // Keep-alive preventivo cada 4s para que los Joy-Cons compatibles nunca apaguen el giroscopio en reposo
-                    if jc.last_keepalive_at.elapsed() >= Duration::from_secs(4) {
-                        wake_imu_nonblocking(&jc.dev, &mut jc.pkt_num);
-                        jc.last_keepalive_at = Instant::now();
-                    }
-
-                    if let Ok(mut hap) = self.pending_haptic[idx].lock() {
-                        if let Some(amp) = hap.take() {
-                            send_rumble(&jc.dev, &mut jc.pkt_num, amp);
-                            jc.rumble_stop_at = Some(Instant::now() + Duration::from_millis(65));
+                    // Máquina de recuperación de 2 pasos con espaciado mínimo de 45 ms entre escrituras HID.
+                    // JAMÁS envía ráfagas dobles de 0x01 ni resetea el IMU cada 4s cuando 0x30 ya fluye,
+                    // evitando el bloqueo L2CAP/UART (`HidBth Event 2`) específico del Joy-Con (R).
+                    if jc.recovery_step == 1 && jc.last_write_at.elapsed() >= Duration::from_millis(45) {
+                        send_enable_imu(&jc.dev, &mut jc.pkt_num);
+                        jc.last_write_at = Instant::now();
+                        jc.recovery_step = 2;
+                    } else if jc.recovery_step == 2
+                        && jc.last_write_at.elapsed() >= Duration::from_millis(45)
+                    {
+                        send_full_report_mode(&jc.dev, &mut jc.pkt_num);
+                        let now_w = Instant::now();
+                        jc.last_write_at = now_w;
+                        jc.last_recovery_at = now_w;
+                        jc.recovery_step = 0;
+                    } else if jc.recovery_step == 0
+                        && jc.last_write_at.elapsed() >= Duration::from_millis(25)
+                    {
+                        if let Ok(mut hap) = self.pending_haptic[idx].lock() {
+                            if let Some(amp) = hap.take() {
+                                send_rumble(&jc.dev, &mut jc.pkt_num, amp);
+                                let now_w = Instant::now();
+                                jc.last_write_at = now_w;
+                                jc.rumble_stop_at = Some(now_w + Duration::from_millis(65));
+                            }
                         }
-                    }
-                    if let Some(stop_time) = jc.rumble_stop_at {
-                        if Instant::now() >= stop_time {
-                            send_rumble(&jc.dev, &mut jc.pkt_num, 0.0);
-                            jc.rumble_stop_at = None;
+                        if let Some(stop_time) = jc.rumble_stop_at {
+                            if Instant::now() >= stop_time
+                                && jc.last_write_at.elapsed() >= Duration::from_millis(25)
+                            {
+                                send_rumble(&jc.dev, &mut jc.pkt_num, 0.0);
+                                jc.last_write_at = Instant::now();
+                                jc.rumble_stop_at = None;
+                            }
                         }
                     }
 
                     loop {
                         match jc.dev.read(&mut buf) {
-                            Ok(0) => break,
+                            Ok(0) => {
+                                jc.consecutive_read_errors = 0;
+                                break;
+                            }
                             Ok(len) => {
                                 any_activity = true;
                                 let now = Instant::now();
                                 jc.last_packet_at = now;
+                                jc.consecutive_read_errors = 0;
 
-                                // Si el mando cayó a modo básico 0x3F (< 49 bytes), lo regresamos a 0x30 + IMU activo
+                                // Si el mando cayó a modo básico 0x3F (< 49 bytes), contamos varios paquetes
+                                // y agendamos recuperación espaciada (con enfriamiento de 900 ms para no ametrallar
+                                // al Joy-Con R con paquetes 0x3F acumulados en el buffer de Windows).
                                 if buf[0] == 0x3F || len < 49 {
-                                    wake_imu_nonblocking(&jc.dev, &mut jc.pkt_num);
-                                    jc.last_keepalive_at = now;
+                                    jc.consecutive_basic_0x3f =
+                                        jc.consecutive_basic_0x3f.saturating_add(1);
+                                    if jc.consecutive_basic_0x3f >= 6
+                                        && jc.recovery_step == 0
+                                        && jc.last_recovery_at.elapsed()
+                                            >= Duration::from_millis(900)
+                                    {
+                                        jc.recovery_step = 1;
+                                        jc.consecutive_basic_0x3f = 0;
+                                    }
                                     continue;
                                 }
 
+                                jc.consecutive_basic_0x3f = 0;
+
                                 if let Some(parsed) =
-                                    parse_report_0x30(&buf[..len], is_right, &jc.cal)
+                                    parse_joycon_report(&buf[..len], is_right, &jc.cal)
                                 {
                                     if jc.stick_warmup_samples < 24 {
                                         if (900..=3200).contains(&parsed.raw_stick_x)
@@ -223,49 +278,55 @@ impl JoyConManager {
                                         }
                                     }
 
-                                    let valid_count =
-                                        parsed.imu_samples.iter().filter(|s| s.valid).count();
+                                    if parsed.has_imu_frame {
+                                        let valid_count =
+                                            parsed.imu_samples.iter().filter(|s| s.valid).count();
 
-                                    if valid_count > 0 {
-                                        jc.consecutive_zero_imu = 0;
-                                        let pkt_dt = jc
-                                            .last_valid_imu_at
-                                            .map(|prev| {
-                                                now.duration_since(prev)
-                                                    .as_secs_f32()
-                                                    .clamp(0.003, 0.045)
-                                            })
-                                            .unwrap_or(0.015);
-                                        jc.last_valid_imu_at = Some(now);
-
-                                        let sub_dt = pkt_dt / (valid_count as f32);
-                                        for sample in &parsed.imu_samples {
-                                            if sample.valid {
-                                                jc.fusion.update(
-                                                    sample.accel_g,
-                                                    sample.gyro_rads,
-                                                    sub_dt,
-                                                );
-                                            }
-                                        }
-
-                                        if !jc.initial_yaw_synced {
-                                            let head_rot = self
-                                                .head_rot_ref
-                                                .lock()
-                                                .map(|g| *g)
-                                                .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                                            jc.fusion.recenter_to_head(head_rot);
-                                            jc.initial_yaw_synced = true;
-                                        }
-                                    } else {
-                                        // Detecta si el Joy-Con durmió su giroscopio al dejar las manos quietas y lo despierta en < 150ms
-                                        jc.consecutive_zero_imu =
-                                            jc.consecutive_zero_imu.saturating_add(1);
-                                        if jc.consecutive_zero_imu >= 8 {
-                                            wake_imu_nonblocking(&jc.dev, &mut jc.pkt_num);
+                                        if valid_count > 0 {
                                             jc.consecutive_zero_imu = 0;
-                                            jc.last_keepalive_at = now;
+                                            let pkt_dt = jc
+                                                .last_valid_imu_at
+                                                .map(|prev| {
+                                                    now.duration_since(prev)
+                                                        .as_secs_f32()
+                                                        .clamp(0.003, 0.045)
+                                                })
+                                                .unwrap_or(0.015);
+                                            jc.last_valid_imu_at = Some(now);
+
+                                            let sub_dt = pkt_dt / (valid_count as f32);
+                                            for sample in &parsed.imu_samples {
+                                                if sample.valid {
+                                                    jc.fusion.update(
+                                                        sample.accel_g,
+                                                        sample.gyro_rads,
+                                                        sub_dt,
+                                                    );
+                                                }
+                                            }
+
+                                            if !jc.initial_yaw_synced {
+                                                let head_rot = self
+                                                    .head_rot_ref
+                                                    .lock()
+                                                    .map(|g| *g)
+                                                    .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                                                jc.fusion.recenter_to_head(head_rot);
+                                                jc.initial_yaw_synced = true;
+                                            }
+                                        } else {
+                                            // Solo reactiva el IMU si lleva >= 20 paquetes 0x30 seguidos en cero
+                                            // y respetando el enfriamiento de 900 ms.
+                                            jc.consecutive_zero_imu =
+                                                jc.consecutive_zero_imu.saturating_add(1);
+                                            if jc.consecutive_zero_imu >= 20
+                                                && jc.recovery_step == 0
+                                                && jc.last_recovery_at.elapsed()
+                                                    >= Duration::from_millis(900)
+                                            {
+                                                jc.recovery_step = 1;
+                                                jc.consecutive_zero_imu = 0;
+                                            }
                                         }
                                     }
 
@@ -303,13 +364,17 @@ impl JoyConManager {
                                 }
                             }
                             Err(_) => {
-                                disconnected = true;
+                                jc.consecutive_read_errors =
+                                    jc.consecutive_read_errors.saturating_add(1);
+                                if jc.consecutive_read_errors >= 16 {
+                                    disconnected = true;
+                                }
                                 break;
                             }
                         }
                     }
 
-                    if jc.last_packet_at.elapsed() > Duration::from_secs(4) {
+                    if jc.last_packet_at.elapsed() > Duration::from_secs(6) {
                         disconnected = true;
                     }
                 }

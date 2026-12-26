@@ -65,6 +65,7 @@ pub struct RawImuSample {
 }
 
 pub struct ParsedJoyConPacket {
+    pub has_imu_frame: bool,
     pub raw_stick_x: u16,
     pub raw_stick_y: u16,
     pub stick_x: f32,
@@ -107,9 +108,14 @@ pub fn send_rumble(dev: &HidDevice, pkt_num: &mut u8, amplitude: f32) {
     let _ = dev.write(&buf);
 }
 
-/// Re-despierta el sensor IMU en caliente sin bloquear el hilo de lectura
-pub fn wake_imu_nonblocking(dev: &HidDevice, pkt_num: &mut u8) {
+/// Paso 1 de reactivación suave del IMU (debe espaciarse >= 40 ms respecto a `send_full_report_mode`
+/// para no saturar el bus UART/NFC del chip Broadcom del Joy-Con Derecho).
+pub fn send_enable_imu(dev: &HidDevice, pkt_num: &mut u8) {
     send_subcommand(dev, pkt_num, 0x40, &[0x01]);
+}
+
+/// Paso 2 de reactivación suave del modo completo 0x30 a 60 Hz (200 Hz IMU sub-frames).
+pub fn send_full_report_mode(dev: &HidDevice, pkt_num: &mut u8) {
     send_subcommand(dev, pkt_num, 0x03, &[0x30]);
 }
 
@@ -132,17 +138,19 @@ fn read_spi_range(dev: &HidDevice, pkt_num: &mut u8, addr: u32, len: u8) -> Opti
     );
 
     let mut buf = [0u8; 64];
-    for _ in 0..25 {
+    for _ in 0..12 {
         if let Ok(n) = dev.read_timeout(&mut buf, 20) {
             if n >= (20 + len as usize)
                 && buf[0] == 0x21
                 && buf[14] == 0x10
                 && buf[15..19] == addr_le
             {
+                thread::sleep(Duration::from_millis(35));
                 return Some(buf[20..20 + len as usize].to_vec());
             }
         }
     }
+    thread::sleep(Duration::from_millis(35));
     None
 }
 
@@ -221,6 +229,10 @@ fn parse_stick_spi_bytes(b: &[u8], is_right: bool) -> Option<StickCalibration> {
 }
 
 pub fn initialize_joycon(dev: &HidDevice, pkt_num: &mut u8, is_right: bool) -> JoyConCalibration {
+    // Pausa inicial tras abrir el handle Bluetooth para que Windows HidBth y el coprocesador
+    // NFC/IR del Joy-Con (R) estabilicen el canal L2CAP antes de recibir subcomandos 0x01.
+    thread::sleep(Duration::from_millis(65));
+
     let imu_cal = read_spi_range(dev, pkt_num, 0x8026, 26)
         .filter(|d| d[0] == 0xB2 && d[1] == 0xA1)
         .map(|d| parse_imu_spi_bytes(&d[2..26]))
@@ -242,14 +254,17 @@ pub fn initialize_joycon(dev: &HidDevice, pkt_num: &mut u8, is_right: bool) -> J
         })
         .unwrap_or_default();
 
+    // Espaciado >= 40 ms entre subcomandos 0x01 (obligatorio para Joy-Con R / BCM20734 + UART NFC/IR)
     send_subcommand(dev, pkt_num, 0x40, &[0x01]);
-    thread::sleep(Duration::from_millis(20));
-    send_subcommand(dev, pkt_num, 0x48, &[0x01]);
-    thread::sleep(Duration::from_millis(20));
-    send_subcommand(dev, pkt_num, 0x30, &[0x01]);
-    thread::sleep(Duration::from_millis(20));
+    thread::sleep(Duration::from_millis(40));
     send_subcommand(dev, pkt_num, 0x03, &[0x30]);
-    thread::sleep(Duration::from_millis(10));
+    thread::sleep(Duration::from_millis(40));
+    // Fija LED de jugador sólido (LED 1 = Izq, LED 2 = Der) para salir del parpadeo de búsqueda
+    let led_mask = if is_right { 0x02 } else { 0x01 };
+    send_subcommand(dev, pkt_num, 0x30, &[led_mask]);
+    thread::sleep(Duration::from_millis(40));
+    send_subcommand(dev, pkt_num, 0x48, &[0x01]);
+    thread::sleep(Duration::from_millis(25));
 
     let _ = dev.set_blocking_mode(false);
     JoyConCalibration {
@@ -258,14 +273,17 @@ pub fn initialize_joycon(dev: &HidDevice, pkt_num: &mut u8, is_right: bool) -> J
     }
 }
 
-pub fn parse_report_0x30(
+pub fn parse_joycon_report(
     buf: &[u8],
     is_right: bool,
     cal: &JoyConCalibration,
 ) -> Option<ParsedJoyConPacket> {
-    if buf.len() < 49 || buf[0] != 0x30 {
+    // Aceptamos tanto `0x30` (modo completo 60Hz + 3 muestras IMU) como `0x21` (respuesta a subcomando,
+    // que comparte exactamente los mismos bytes 0..13 de botones/joystick pero lleva ACK en 13..49).
+    if buf.len() < 49 || (buf[0] != 0x30 && buf[0] != 0x21) {
         return None;
     }
+    let has_imu_frame = buf[0] == 0x30;
 
     let (trigger, grip, btn_primary, btn_secondary, btn_system, btn_stick, btn_recenter, stick_bytes) =
         if is_right {
@@ -359,7 +377,19 @@ pub fn parse_report_0x30(
         }
     };
 
+    let empty_imu = RawImuSample {
+        valid: false,
+        accel_g: [0.0; 3],
+        gyro_rads: [0.0; 3],
+    };
+    let imu_samples = if has_imu_frame {
+        [parse_sample(13), parse_sample(25), parse_sample(37)]
+    } else {
+        [empty_imu, empty_imu, empty_imu]
+    };
+
     Some(ParsedJoyConPacket {
+        has_imu_frame,
         raw_stick_x: raw_x,
         raw_stick_y: raw_y,
         stick_x,
@@ -371,6 +401,6 @@ pub fn parse_report_0x30(
         btn_system,
         btn_stick,
         btn_recenter,
-        imu_samples: [parse_sample(13), parse_sample(25), parse_sample(37)],
+        imu_samples,
     })
 }
